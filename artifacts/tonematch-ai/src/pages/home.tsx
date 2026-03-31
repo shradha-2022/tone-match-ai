@@ -82,6 +82,170 @@ function extractSkinRgb(
   };
 }
 
+// ─── Perceptual colour science ────────────────────────────────────────────────
+//
+// When you hold a colour swatch near your face, the swatch doesn't change —
+// but your skin features do.  A harmonious colour:
+//   • brings out your skin's natural warmth or coolness
+//   • creates enough luminance contrast to make your face look defined
+//   • doesn't introduce a competing colour temperature that creates visual noise
+//
+// We model this with three signals computed in the perceptually-uniform CIELAB
+// colour space, then combine them into a 0-100 compatibility score.
+
+// sRGB byte (0-255) → linear light
+function linearise(c: number): number {
+  const n = c / 255;
+  return n <= 0.04045 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
+}
+
+// Linear RGB → CIELAB (D65 illuminant)
+function rgbToLab(r: number, g: number, b: number): [number, number, number] {
+  const rl = linearise(r), gl = linearise(g), bl = linearise(b);
+  // Linear RGB → XYZ (D65)
+  const X = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047;
+  const Y = (0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl) / 1.00000;
+  const Z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / 1.08883;
+  const f = (t: number) => t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+  const L = 116 * f(Y) - 16;
+  const a = 500 * (f(X) - f(Y));
+  const bStar = 200 * (f(Y) - f(Z));
+  return [L, a, bStar];
+}
+
+// Parse a CSS hex colour → {r,g,b}
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.replace("#", ""), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+// Hue angle (°) from CIELAB a* b*
+function labHue(a: number, b: number): number {
+  return (Math.atan2(b, a) * 180) / Math.PI;
+}
+
+// Smallest angular difference between two hue angles
+function hueDiff(h1: number, h2: number): number {
+  const d = Math.abs(h1 - h2) % 360;
+  return d > 180 ? 360 - d : d;
+}
+
+interface HarmonyAnalysis {
+  score: number;           // 0-100 overall compatibility
+  verdict: "suits" | "avoid" | "neutral";
+  headline: string;        // "This colour suits you!"
+  reason: string;          // short explanation
+  signals: {
+    temperatureMatch: number;   // 0-100
+    contrast: number;           // 0-100
+    harmonyType: string;        // e.g. "complementary", "analogous"
+    harmonyScore: number;       // 0-100
+  };
+}
+
+/**
+ * Analyses how a clothing colour interacts with detected skin.
+ *
+ * @param skinRgb   The median sampled skin colour (from FaceMesh extraction)
+ * @param colorHex  The candidate clothing colour (#rrggbb)
+ * @param undertone "warm" | "cool" | "neutral"
+ */
+function analyzeColorHarmony(
+  skinRgb: { r: number; g: number; b: number },
+  colorHex: string,
+  undertone: string,
+): HarmonyAnalysis {
+  const [sL, sA, sB] = rgbToLab(skinRgb.r, skinRgb.g, skinRgb.b);
+  const [cR, cG, cB] = hexToRgb(colorHex);
+  const [cL, cA, cBStar] = rgbToLab(cR, cG, cB);
+
+  // ── Signal 1: Temperature alignment ──────────────────────────────────────
+  // CIELAB b* > 0 = yellow/warm  |  b* < 0 = blue/cool
+  // The clothing colour's warmth is its b* (positive=warm, negative=cool).
+  // A warm skin tone is flattered by warm–neutral colours, and vice-versa.
+  const skinWarm  = sB;         // positive = warm skin
+  const colorWarm = cBStar;     // positive = warm colour
+
+  // Agreement: both warm or both cool = good; mismatch = tension
+  // Score 100 when signs agree strongly, drops toward 0 on strong mismatch
+  const tempProduct  = skinWarm * colorWarm;   // positive = agree, negative = clash
+  const tempMagnitude = Math.max(Math.abs(skinWarm), Math.abs(colorWarm), 1);
+  const tempRaw  = tempProduct / (tempMagnitude * tempMagnitude) * 100;
+  // Map [-100, 100] → [0, 100]
+  const temperatureMatch = Math.max(0, Math.min(100, 50 + tempRaw * 0.5));
+
+  // ── Signal 2: Luminance contrast ─────────────────────────────────────────
+  // WCAG-style: the face needs contrast against the clothing to look defined.
+  // Too little contrast → features are lost (colour "merges" with skin).
+  // Too much → overpowering.  Ideal band ΔL ≈ 25–60.
+  const deltaL = Math.abs(sL - cL);
+  let contrast = 0;
+  if (deltaL < 5)        contrast = 20;   // near-identical — washes out
+  else if (deltaL < 20)  contrast = 50 + (deltaL - 5) * (30 / 15);
+  else if (deltaL <= 60) contrast = 80 + (deltaL - 20) * (20 / 40);
+  else                   contrast = Math.max(40, 100 - (deltaL - 60) * 1.5); // too high = harsh
+
+  // ── Signal 3: Hue harmony ─────────────────────────────────────────────────
+  // Based on classical colour wheel relationships, scored in CIELAB hue angle.
+  const skinHue  = labHue(sA, sB);
+  const colorHue = labHue(cA, cBStar);
+  const diff     = hueDiff(skinHue, colorHue);
+
+  // Harmony windows (degrees of separation):
+  //   Analogous      0–30   → highly flattering, colours "echo" the skin
+  //   Split-compl.   150–180 → classic complement, creates vibrant definition
+  //   Triadic        115–145 → balanced, interesting
+  //   Neutral        30–70  → safe, low energy
+  //   Clash          70–115 → competing tones, harder to wear
+  let harmonyType  = "";
+  let harmonyScore = 0;
+  if (diff <= 30)                    { harmonyType = "analogous";      harmonyScore = 90; }
+  else if (diff <= 70)               { harmonyType = "tonal";          harmonyScore = 65; }
+  else if (diff <= 115)              { harmonyType = "clash zone";     harmonyScore = 35; }
+  else if (diff <= 145)              { harmonyType = "triadic";        harmonyScore = 70; }
+  else                               { harmonyType = "complementary";  harmonyScore = 85; }
+
+  // Low-chroma colours (blacks, whites, navies, beiges) are universally wearable
+  const colorChroma = Math.sqrt(cA * cA + cBStar * cBStar);
+  if (colorChroma < 18) { harmonyType = "neutral/achromatic"; harmonyScore = Math.max(harmonyScore, 70); }
+
+  // ── Weighted combination ─────────────────────────────────────────────────
+  // Temperature is the strongest predictor for skin undertone compatibility.
+  const raw = temperatureMatch * 0.45 + contrast * 0.30 + harmonyScore * 0.25;
+  const score = Math.round(Math.max(0, Math.min(100, raw)));
+
+  // ── Verdict ──────────────────────────────────────────────────────────────
+  let verdict: "suits" | "avoid" | "neutral";
+  let headline: string;
+  let reason: string;
+
+  if (score >= 68) {
+    verdict  = "suits";
+    headline = "This colour suits you!";
+    reason = harmonyType === "analogous"
+      ? "It echoes your skin's natural hue, making your complexion glow."
+      : harmonyType === "complementary"
+      ? "The contrast with your skin sharpens and defines your features."
+      : `Good luminance contrast + ${harmonyType} harmony enhances your undertone.`;
+  } else if (score <= 42) {
+    verdict  = "avoid";
+    headline = "This colour may not suit you.";
+    reason = temperatureMatch < 40
+      ? undertone === "warm"
+        ? "Cool-toned shades can cancel out your warm golden skin and create a grey cast."
+        : "Warm-toned shades can clash with your cool/rosy skin, making it look ruddy."
+      : contrast < 35
+      ? "Too close to your skin tone — features blend in and lose definition."
+      : "The colour temperature fights with your undertone, creating visual noise.";
+  } else {
+    verdict  = "neutral";
+    headline = "This colour is wearable for you.";
+    reason = "It doesn't strongly amplify or clash — styling and fabric choice will determine the result.";
+  }
+
+  return { score, verdict, headline, reason, signals: { temperatureMatch: Math.round(temperatureMatch), contrast: Math.round(contrast), harmonyType, harmonyScore } };
+}
+
 // ─── Try-on overlay renderer ───────────────────────────────────────────────────
 // Draws the captured image + a soft colour drape over the neck/collar area.
 function drawTryOn(
@@ -150,16 +314,13 @@ function drawTryOn(
   ctx.restore();
 }
 
-// ─── Suitability check ────────────────────────────────────────────────────────
-// Returns "best" | "avoid" | "neutral" based on which list the hex is in.
-function checkSuitability(
-  hex: string,
-  results: AnalyzeToneResult,
-): "best" | "avoid" | "neutral" {
-  const norm = hex.toUpperCase();
-  if (results.bestClothingColors.some(c => c.hex.toUpperCase() === norm)) return "best";
-  if (results.avoidColors.some(c => c.hex.toUpperCase() === norm))        return "avoid";
-  return "neutral";
+// ─── Helpers for try-on palette dots ─────────────────────────────────────────
+// Quick list-based check to put green/red dots on palette swatches
+function paletteStatus(hex: string, res: AnalyzeToneResult): "best" | "avoid" | "other" {
+  const n = hex.toUpperCase();
+  if (res.bestClothingColors.some(c => c.hex.toUpperCase() === n)) return "best";
+  if (res.avoidColors.some(c => c.hex.toUpperCase() === n))        return "avoid";
+  return "other";
 }
 
 // ─── Undertone config ─────────────────────────────────────────────────────────
@@ -337,8 +498,11 @@ export default function Home() {
 
   const cfg = results ? undertoneConfig[results.undertone as keyof typeof undertoneConfig] : null;
 
-  // Suitability of currently selected try-on color
-  const suitability = tryOnColor && results ? checkSuitability(tryOnColor, results) : null;
+  // Perceptual colour harmony analysis for the currently selected try-on colour.
+  // Re-computed whenever the selected colour or results change — instant, no API call needed.
+  const harmonyAnalysis = tryOnColor && results
+    ? analyzeColorHarmony(results.dominantRgb, tryOnColor, results.undertone)
+    : null;
 
   // All palette colors = best + avoid (for try-on, show all so user can compare)
   const allPaletteColors = results
@@ -563,32 +727,61 @@ export default function Home() {
 
                 {/* Palette & suitability */}
                 <div className="flex-1">
-                  {/* Suitability verdict */}
-                  {tryOnColor && suitability && (
-                    <div className={`flex items-center gap-3 rounded-2xl px-5 py-3.5 mb-5 ${
-                      suitability === "best"
-                        ? "bg-green-50 border border-green-200"
-                        : suitability === "avoid"
-                        ? "bg-red-50 border border-red-200"
-                        : "bg-muted border border-border"
+                  {/* Perceptual harmony analysis verdict */}
+                  {harmonyAnalysis && (
+                    <div className={`rounded-2xl border mb-5 overflow-hidden ${
+                      harmonyAnalysis.verdict === "suits"
+                        ? "bg-green-50 border-green-200"
+                        : harmonyAnalysis.verdict === "avoid"
+                        ? "bg-red-50 border-red-200"
+                        : "bg-muted border-border"
                     }`}>
-                      {suitability === "best"  && <CheckCircle2 className="w-5 h-5 text-green-600 shrink-0" />}
-                      {suitability === "avoid" && <XCircle      className="w-5 h-5 text-red-500   shrink-0" />}
-                      {suitability === "neutral" && <Sparkles   className="w-5 h-5 text-muted-foreground shrink-0" />}
-                      <div>
-                        <p className={`font-semibold text-sm ${
-                          suitability === "best"  ? "text-green-700"
-                          : suitability === "avoid" ? "text-red-600"
-                          : "text-foreground"}`}>
-                          {suitability === "best"    && "This color suits you!"}
-                          {suitability === "avoid"   && "This color may not suit you."}
-                          {suitability === "neutral" && "This color works for most undertones."}
-                        </p>
-                        <p className="text-xs text-muted-foreground mt-0.5">
-                          {suitability === "best"    && "It complements your undertone beautifully."}
-                          {suitability === "avoid"   && "It may clash with your skin's natural hue."}
-                          {suitability === "neutral" && "Not on either list — a flexible choice."}
-                        </p>
+                      {/* Headline row */}
+                      <div className="flex items-start gap-3 px-5 pt-4 pb-3">
+                        {harmonyAnalysis.verdict === "suits"   && <CheckCircle2 className="w-5 h-5 text-green-600 shrink-0 mt-0.5" />}
+                        {harmonyAnalysis.verdict === "avoid"   && <XCircle      className="w-5 h-5 text-red-500   shrink-0 mt-0.5" />}
+                        {harmonyAnalysis.verdict === "neutral" && <Sparkles     className="w-5 h-5 text-muted-foreground shrink-0 mt-0.5" />}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className={`font-semibold text-sm ${
+                              harmonyAnalysis.verdict === "suits"   ? "text-green-700"
+                              : harmonyAnalysis.verdict === "avoid" ? "text-red-600"
+                              : "text-foreground"
+                            }`}>
+                              {harmonyAnalysis.headline}
+                            </p>
+                            {/* Compatibility score badge */}
+                            <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                              harmonyAnalysis.score >= 68 ? "bg-green-200 text-green-800"
+                              : harmonyAnalysis.score <= 42 ? "bg-red-200 text-red-700"
+                              : "bg-stone-200 text-stone-700"
+                            }`}>
+                              {harmonyAnalysis.score}% match
+                            </span>
+                          </div>
+                          <p className="text-xs text-muted-foreground mt-1 leading-relaxed">{harmonyAnalysis.reason}</p>
+                        </div>
+                      </div>
+
+                      {/* Signal breakdown bar */}
+                      <div className="px-5 pb-4 grid grid-cols-3 gap-3">
+                        <SignalBar
+                          label="Temp. match"
+                          value={harmonyAnalysis.signals.temperatureMatch}
+                          tip={harmonyAnalysis.signals.temperatureMatch >= 60
+                            ? "Colour temperature aligns with your undertone"
+                            : "Colour temperature contrasts with your undertone"}
+                        />
+                        <SignalBar
+                          label="Contrast"
+                          value={harmonyAnalysis.signals.contrast}
+                          tip="Luminance difference — defines facial features"
+                        />
+                        <SignalBar
+                          label="Harmony"
+                          value={harmonyAnalysis.signals.harmonyScore}
+                          tip={`Hue relationship: ${harmonyAnalysis.signals.harmonyType}`}
+                        />
                       </div>
                     </div>
                   )}
@@ -599,7 +792,7 @@ export default function Home() {
                   </p>
                   <div className="grid grid-cols-5 sm:grid-cols-6 gap-2.5">
                     {allPaletteColors.map((c, i) => {
-                      const suit = checkSuitability(c.hex, results);
+                      const suit = paletteStatus(c.hex, results);
                       const isSelected = tryOnColor === c.hex;
                       return (
                         <button
@@ -721,6 +914,22 @@ function SwatchCard({ name, hex, muted }: { name: string; hex: string; muted?: b
       <div className="bg-card px-3 py-2.5">
         <p className="text-xs font-semibold text-card-foreground leading-tight">{name}</p>
         <p className="text-[10px] font-mono text-muted-foreground mt-0.5">{hex}</p>
+      </div>
+    </div>
+  );
+}
+
+// Compact signal bar used inside the harmony analysis card
+function SignalBar({ label, value, tip }: { label: string; value: number; tip: string }) {
+  const color = value >= 68 ? "bg-green-400" : value >= 45 ? "bg-amber-400" : "bg-red-400";
+  return (
+    <div title={tip}>
+      <div className="flex justify-between items-center mb-1">
+        <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{label}</span>
+        <span className="text-[10px] font-bold text-foreground">{value}</span>
+      </div>
+      <div className="h-1.5 bg-black/8 rounded-full overflow-hidden">
+        <div className={`h-full rounded-full transition-all duration-500 ${color}`} style={{ width: `${value}%` }} />
       </div>
     </div>
   );
