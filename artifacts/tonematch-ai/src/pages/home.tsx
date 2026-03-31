@@ -269,11 +269,12 @@ function drawTryOn(
   const faceW    = Math.abs(jawR.x - jawL.x) * W;
   const centerX  = ((jawL.x + jawR.x) / 2) * W;
 
-  // Neck/collar region: trapezoid that widens toward the bottom (shoulder line)
-  const neckTop  = chinY + faceW * 0.05;   // just below chin
-  const neckBot  = chinY + faceW * 0.75;   // approximate shoulder top
-  const halfTopW = faceW * 0.28;           // half-width at neck top
-  const halfBotW = faceW * 0.70;           // half-width at shoulder (wider = shoulders)
+  // Clothing region: starts just below chin and fills the rest of the canvas,
+  // so it always covers the full body area regardless of photo framing.
+  const neckTop  = chinY + faceW * 0.04;   // just below chin
+  const neckBot  = H;                       // extend all the way to the bottom edge
+  const halfTopW = faceW * 0.30;           // narrow at the neck
+  const halfBotW = W * 0.70;              // wide at the bottom — full shoulder/torso width
 
   // Parse hex → rgb
   const bigint = parseInt(hex.slice(1), 16);
@@ -281,11 +282,12 @@ function drawTryOn(
   const gg = (bigint >> 8)  & 255;
   const bb = bigint & 255;
 
-  // Gradient: stronger at top (collar), fades toward bottom (chest)
+  // Gradient: strong and opaque near collar, stays solid through torso, fades only at very bottom
   const grad = ctx.createLinearGradient(centerX, neckTop, centerX, neckBot);
-  grad.addColorStop(0,   `rgba(${rr},${gg},${bb},0.72)`);
-  grad.addColorStop(0.5, `rgba(${rr},${gg},${bb},0.62)`);
-  grad.addColorStop(1,   `rgba(${rr},${gg},${bb},0.15)`);
+  grad.addColorStop(0,    `rgba(${rr},${gg},${bb},0.78)`);
+  grad.addColorStop(0.15, `rgba(${rr},${gg},${bb},0.72)`);
+  grad.addColorStop(0.70, `rgba(${rr},${gg},${bb},0.68)`);
+  grad.addColorStop(1,    `rgba(${rr},${gg},${bb},0.55)`);
 
   // Soft-edged trapezoid path
   ctx.save();
@@ -306,9 +308,9 @@ function drawTryOn(
   );
   ctx.closePath();
 
-  // Feathered edge via shadow blur trick
-  ctx.shadowBlur  = faceW * 0.12;
-  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.4)`;
+  // Feathered edge via shadow blur trick — scaled to canvas width for large shapes
+  ctx.shadowBlur  = W * 0.06;
+  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.35)`;
   ctx.fillStyle   = grad;
   ctx.fill();
   ctx.restore();
