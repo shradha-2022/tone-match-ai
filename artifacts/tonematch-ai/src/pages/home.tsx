@@ -1,27 +1,17 @@
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 import { useAnalyzeTone } from "@workspace/api-client-react";
 import {
-  Upload, Sparkles, AlertCircle, RefreshCw,
-  Shirt, Scissors, Palette, Brush, Ban, Sun,
+  Upload, Camera, Sparkles, AlertCircle, RefreshCw,
+  Shirt, Scissors, Brush, Ban, Sun, CheckCircle2, XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import type { AnalyzeToneResult } from "@workspace/api-client-react";
 
-declare global {
-  interface Window { FaceMesh: any; }
-}
+declare global { interface Window { FaceMesh: any; } }
 
-// ─── MediaPipe landmark indices for skin regions ──────────────────────────────
-//
-// We sample from 5 independent regions to get a robust average:
-//   • Left cheek    (MediaPipe right-side of the face)
-//   • Right cheek   (MediaPipe left-side of the face)
-//   • Forehead      (upper-centre landmarks)
-//   • Nose bridge   (avoids tip, which is often oilier/redder)
-//   • Chin / jaw    (lower face skin)
-//
-// Multiple points per region → median filter removes specular highlights and shadows.
+// ─── Landmark indices ──────────────────────────────────────────────────────────
+// Skin sampling regions (cheeks, forehead, nose bridge, chin)
 const SKIN_REGIONS: Record<string, number[]> = {
   leftCheek:  [234, 227, 116, 123, 147, 213],
   rightCheek: [454, 447, 345, 352, 376, 433],
@@ -30,141 +20,181 @@ const SKIN_REGIONS: Record<string, number[]> = {
   chin:       [152, 377, 400, 148, 176],
 };
 
-// ─── Pixel-level helpers ──────────────────────────────────────────────────────
+// Key landmarks for neck/shoulder overlay geometry
+const CHIN_TIP   = 152;    // bottom of chin
+const JAW_LEFT   = 127;    // left jaw edge (MediaPipe left = your right)
+const JAW_RIGHT  = 356;    // right jaw edge
 
+// ─── Pixel helpers ─────────────────────────────────────────────────────────────
 function sampleRegion(
-  data: Uint8ClampedArray,
-  imgW: number,
-  imgH: number,
-  cx: number,
-  cy: number,
-  radius = 8,
+  data: Uint8ClampedArray, imgW: number, imgH: number,
+  cx: number, cy: number, radius = 8,
 ): Array<[number, number, number]> {
   const pixels: Array<[number, number, number]> = [];
   for (let dy = -radius; dy <= radius; dy++) {
     for (let dx = -radius; dx <= radius; dx++) {
-      // Only sample within a circle
       if (dx * dx + dy * dy > radius * radius) continue;
-      const px = cx + dx;
-      const py = cy + dy;
+      const px = cx + dx, py = cy + dy;
       if (px < 0 || px >= imgW || py < 0 || py >= imgH) continue;
       const i = (py * imgW + px) * 4;
-      const r = data[i], g = data[i + 1], b = data[i + 2];
-
-      // Convert to HSV to filter shadows and highlights
-      const rn = r / 255, gn = g / 255, bn = b / 255;
-      const max = Math.max(rn, gn, bn);
-      const min = Math.min(rn, gn, bn);
-      const v = max;
-      const s = max === 0 ? 0 : (max - min) / max;
-
-      // Reject pixels that are too dark (shadow), too bright (specular), or desaturated
-      if (v < 0.20) continue;   // shadow
-      if (v > 0.96) continue;   // overexposed
-      if (s < 0.04) continue;   // near-grey — not skin
-
+      const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
+      const max = Math.max(r, g, b) / 255;
+      const min = Math.min(r, g, b) / 255;
+      const v = max, s = max === 0 ? 0 : (max - min) / max;
+      if (v < 0.20 || v > 0.96 || s < 0.04) continue; // reject shadows/highlights/grey
       pixels.push([r, g, b]);
     }
   }
   return pixels;
 }
 
-// Median over an array of numbers
 function median(arr: number[]): number {
-  if (arr.length === 0) return 0;
-  const sorted = [...arr].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  if (!arr.length) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  return s.length % 2 ? s[Math.floor(s.length / 2)] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 }
 
-// Normalise brightness: scale each pixel so its luminance ≈ target,
-// preserving the R:G:B ratios (removes lighting cast without shifting hue).
-function normaliseBrightness(pixels: Array<[number, number, number]>, targetL = 160): Array<[number, number, number]> {
+function normaliseBrightness(pixels: Array<[number, number, number]>, target = 160): Array<[number, number, number]> {
   return pixels.map(([r, g, b]) => {
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (lum === 0) return [r, g, b];
-    const scale = targetL / lum;
-    return [
-      Math.min(255, Math.round(r * scale)),
-      Math.min(255, Math.round(g * scale)),
-      Math.min(255, Math.round(b * scale)),
-    ] as [number, number, number];
+    if (!lum) return [r, g, b];
+    const k = target / lum;
+    return [Math.min(255, r * k), Math.min(255, g * k), Math.min(255, b * k)] as [number, number, number];
   });
 }
 
-// ─── Main sampling function ───────────────────────────────────────────────────
-
 function extractSkinRgb(
-  landmarks: Array<{ x: number; y: number; z: number }>,
-  data: Uint8ClampedArray,
-  imgW: number,
-  imgH: number,
-): { r: number; g: number; b: number } | null {
-  let allPixels: Array<[number, number, number]> = [];
-
-  for (const [, pointIndices] of Object.entries(SKIN_REGIONS)) {
-    for (const idx of pointIndices) {
-      const lm = landmarks[idx];
-      if (!lm) continue;
-      const cx = Math.round(lm.x * imgW);
-      const cy = Math.round(lm.y * imgH);
-      const pixels = sampleRegion(data, imgW, imgH, cx, cy, 8);
-      allPixels = allPixels.concat(pixels);
+  lms: Array<{ x: number; y: number; z: number }>,
+  data: Uint8ClampedArray, w: number, h: number,
+) {
+  let all: Array<[number, number, number]> = [];
+  for (const ids of Object.values(SKIN_REGIONS))
+    for (const id of ids) {
+      const lm = lms[id]; if (!lm) continue;
+      all = all.concat(sampleRegion(data, w, h, Math.round(lm.x * w), Math.round(lm.y * h)));
     }
-  }
-
-  if (allPixels.length < 10) return null;
-
-  // Normalise brightness across all sampled pixels to reduce lighting bias
-  const normalised = normaliseBrightness(allPixels, 160);
-
-  // Take the median of each channel — robust to outlier pixels
-  const r = median(normalised.map(p => p[0]));
-  const g = median(normalised.map(p => p[1]));
-  const b = median(normalised.map(p => p[2]));
-
-  return { r: Math.round(r), g: Math.round(g), b: Math.round(b) };
+  if (all.length < 10) return null;
+  const norm = normaliseBrightness(all);
+  return {
+    r: Math.round(median(norm.map(p => p[0]))),
+    g: Math.round(median(norm.map(p => p[1]))),
+    b: Math.round(median(norm.map(p => p[2]))),
+  };
 }
 
-// ─── Undertone badge style helpers ───────────────────────────────────────────
+// ─── Try-on overlay renderer ───────────────────────────────────────────────────
+// Draws the captured image + a soft colour drape over the neck/collar area.
+function drawTryOn(
+  canvas: HTMLCanvasElement,
+  img: HTMLImageElement,
+  lms: Array<{ x: number; y: number; z: number }>,
+  hex: string,
+) {
+  const W = canvas.width, H = canvas.height;
+  const ctx = canvas.getContext("2d")!;
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(img, 0, 0, W, H);
 
-const undertoneConfig: Record<
-  "warm" | "cool" | "neutral",
-  { label: string; bg: string; text: string; dot: string; tagline: string }
-> = {
-  warm: {
-    label: "Warm",
-    tagline: "Golden · Peachy · Yellow-based",
-    bg: "bg-amber-100",
-    text: "text-amber-800",
-    dot: "#C2714F",
-  },
-  cool: {
-    label: "Cool",
-    tagline: "Pink · Rosy · Blue-based",
-    bg: "bg-blue-100",
-    text: "text-blue-800",
-    dot: "#4169E1",
-  },
-  neutral: {
-    label: "Neutral",
-    tagline: "Balanced · Versatile · Muted-toned",
-    bg: "bg-stone-100",
-    text: "text-stone-700",
-    dot: "#8C8680",
-  },
-};
+  // Compute geometry from landmarks
+  const chin     = lms[CHIN_TIP];
+  const jawL     = lms[JAW_LEFT];
+  const jawR     = lms[JAW_RIGHT];
+  if (!chin || !jawL || !jawR) return;
+
+  const chinY    = chin.y * H;
+  const faceW    = Math.abs(jawR.x - jawL.x) * W;
+  const centerX  = ((jawL.x + jawR.x) / 2) * W;
+
+  // Neck/collar region: trapezoid that widens toward the bottom (shoulder line)
+  const neckTop  = chinY + faceW * 0.05;   // just below chin
+  const neckBot  = chinY + faceW * 0.75;   // approximate shoulder top
+  const halfTopW = faceW * 0.28;           // half-width at neck top
+  const halfBotW = faceW * 0.70;           // half-width at shoulder (wider = shoulders)
+
+  // Parse hex → rgb
+  const bigint = parseInt(hex.slice(1), 16);
+  const rr = (bigint >> 16) & 255;
+  const gg = (bigint >> 8)  & 255;
+  const bb = bigint & 255;
+
+  // Gradient: stronger at top (collar), fades toward bottom (chest)
+  const grad = ctx.createLinearGradient(centerX, neckTop, centerX, neckBot);
+  grad.addColorStop(0,   `rgba(${rr},${gg},${bb},0.72)`);
+  grad.addColorStop(0.5, `rgba(${rr},${gg},${bb},0.62)`);
+  grad.addColorStop(1,   `rgba(${rr},${gg},${bb},0.15)`);
+
+  // Soft-edged trapezoid path
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(centerX - halfTopW, neckTop);
+  ctx.lineTo(centerX + halfTopW, neckTop);
+  // Bezier curves for natural shoulder slope
+  ctx.bezierCurveTo(
+    centerX + halfTopW + halfBotW * 0.1, neckTop + (neckBot - neckTop) * 0.5,
+    centerX + halfBotW,                  neckBot,
+    centerX + halfBotW,                  neckBot,
+  );
+  ctx.lineTo(centerX - halfBotW, neckBot);
+  ctx.bezierCurveTo(
+    centerX - halfBotW,                  neckBot,
+    centerX - halfTopW - halfBotW * 0.1, neckTop + (neckBot - neckTop) * 0.5,
+    centerX - halfTopW,                  neckTop,
+  );
+  ctx.closePath();
+
+  // Feathered edge via shadow blur trick
+  ctx.shadowBlur  = faceW * 0.12;
+  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.4)`;
+  ctx.fillStyle   = grad;
+  ctx.fill();
+  ctx.restore();
+}
+
+// ─── Suitability check ────────────────────────────────────────────────────────
+// Returns "best" | "avoid" | "neutral" based on which list the hex is in.
+function checkSuitability(
+  hex: string,
+  results: AnalyzeToneResult,
+): "best" | "avoid" | "neutral" {
+  const norm = hex.toUpperCase();
+  if (results.bestClothingColors.some(c => c.hex.toUpperCase() === norm)) return "best";
+  if (results.avoidColors.some(c => c.hex.toUpperCase() === norm))        return "avoid";
+  return "neutral";
+}
+
+// ─── Undertone config ─────────────────────────────────────────────────────────
+const undertoneConfig = {
+  warm:    { label: "Warm",    tagline: "Golden · Peachy · Yellow-based",  bg: "bg-amber-100", text: "text-amber-800", dot: "#C2714F" },
+  cool:    { label: "Cool",    tagline: "Pink · Rosy · Blue-based",        bg: "bg-blue-100",  text: "text-blue-800",  dot: "#4169E1" },
+  neutral: { label: "Neutral", tagline: "Balanced · Versatile · Muted",    bg: "bg-stone-100", text: "text-stone-700", dot: "#8C8680" },
+} as const;
 
 // ─── Component ────────────────────────────────────────────────────────────────
-
 export default function Home() {
-  const [imageSrc, setImageSrc] = useState<string | null>(null);
-  const [status, setStatus] = useState<"idle" | "loading" | "success" | "error">("idle");
-  const [statusText, setStatusText] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [results, setResults] = useState<AnalyzeToneResult | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  // Input mode: upload or camera
+  const [inputMode, setInputMode] = useState<"upload" | "camera">("upload");
 
+  // Camera state
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraError, setCameraError]   = useState<string | null>(null);
+  const videoRef    = useRef<HTMLVideoElement>(null);
+  const streamRef   = useRef<MediaStream | null>(null);
+
+  // Image & analysis state
+  const [imageSrc, setImageSrc]   = useState<string | null>(null);
+  const [capturedImg]             = useState<HTMLImageElement>(() => new Image());
+  const [landmarks, setLandmarks] = useState<Array<{ x: number; y: number; z: number }> | null>(null);
+  const [status, setStatus]       = useState<"idle" | "loading" | "success" | "error">("idle");
+  const [statusText, setStatusText] = useState("");
+  const [error, setError]         = useState<string | null>(null);
+  const [results, setResults]     = useState<AnalyzeToneResult | null>(null);
+
+  // Try-on state
+  const tryOnCanvasRef         = useRef<HTMLCanvasElement>(null);
+  const [tryOnColor, setTryOnColor] = useState<string | null>(null);
+  const fileInputRef           = useRef<HTMLInputElement>(null);
+
+  // ── API mutation ─────────────────────────────────────────────────────────────
   const analyzeToneMutation = useAnalyzeTone({
     mutation: {
       onSuccess: (data) => { setResults(data); setStatus("success"); },
@@ -172,56 +202,88 @@ export default function Home() {
     },
   });
 
+  // ── Camera lifecycle ─────────────────────────────────────────────────────────
+  const startCamera = async () => {
+    setCameraError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+      });
+      streamRef.current = stream;
+      if (videoRef.current) videoRef.current.srcObject = stream;
+      setCameraActive(true);
+    } catch (e: any) {
+      setCameraError(e.message ?? "Could not access camera. Check browser permissions.");
+    }
+  };
+
+  const stopCamera = useCallback(() => {
+    streamRef.current?.getTracks().forEach(t => t.stop());
+    streamRef.current = null;
+    setCameraActive(false);
+  }, []);
+
+  // Stop camera when switching to upload mode or unmounting
+  useEffect(() => {
+    if (inputMode === "upload") stopCamera();
+    return () => stopCamera();
+  }, [inputMode, stopCamera]);
+
+  // Capture a frame from the webcam
+  const captureFrame = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    const canvas = document.createElement("canvas");
+    canvas.width  = video.videoWidth  || 640;
+    canvas.height = video.videoHeight || 480;
+    canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+    stopCamera();
+    processImage(dataUrl);
+  };
+
+  // ── Core image processing ─────────────────────────────────────────────────────
   const processImage = useCallback(async (imgUrl: string) => {
     setImageSrc(imgUrl);
     setStatus("loading");
     setError(null);
     setResults(null);
+    setLandmarks(null);
+    setTryOnColor(null);
 
     const img = new Image();
     img.crossOrigin = "anonymous";
-
     img.onload = async () => {
       try {
         setStatusText("Loading FaceMesh model…");
-        if (!window.FaceMesh) throw new Error("FaceMesh library not loaded. Check your internet connection.");
+        if (!window.FaceMesh) throw new Error("FaceMesh not loaded. Check internet connection.");
 
         const faceMesh = new window.FaceMesh({
-          locateFile: (file: string) =>
-            `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`,
+          locateFile: (f: string) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${f}`,
         });
+        faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
 
-        faceMesh.setOptions({
-          maxNumFaces: 1,
-          refineLandmarks: true,
-          minDetectionConfidence: 0.5,
-          minTrackingConfidence: 0.5,
-        });
-
-        faceMesh.onResults((faceResults: any) => {
-          if (!faceResults.multiFaceLandmarks?.length) {
-            setError("No face detected. Try a well-lit, front-facing photo with no heavy make-up.");
+        faceMesh.onResults((fr: any) => {
+          if (!fr.multiFaceLandmarks?.length) {
+            setError("No face detected. Try a well-lit, front-facing photo.");
             setStatus("error");
             return;
           }
+          const lms = fr.multiFaceLandmarks[0];
+          setLandmarks(lms);
 
-          const landmarks = faceResults.multiFaceLandmarks[0];
+          // Copy img reference so try-on can use it later
+          Object.assign(capturedImg, { src: imgUrl });
 
-          // Draw image to a hidden canvas to read pixel data
-          const canvas = document.createElement("canvas");
-          canvas.width  = img.width;
-          canvas.height = img.height;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) { setError("Canvas context unavailable."); setStatus("error"); return; }
-          ctx.drawImage(img, 0, 0, img.width, img.height);
+          const offscreen = document.createElement("canvas");
+          offscreen.width  = img.width;
+          offscreen.height = img.height;
+          const ctx = offscreen.getContext("2d")!;
+          ctx.drawImage(img, 0, 0);
           const { data } = ctx.getImageData(0, 0, img.width, img.height);
 
-          const rgb = extractSkinRgb(landmarks, data, img.width, img.height);
-          if (!rgb) {
-            setError("Could not sample enough skin pixels — please try a clearer photo.");
-            setStatus("error");
-            return;
-          }
+          const rgb = extractSkinRgb(lms, data, img.width, img.height);
+          if (!rgb) { setError("Could not sample skin pixels — try a clearer photo."); setStatus("error"); return; }
 
           setStatusText("Classifying undertone…");
           analyzeToneMutation.mutate({ data: rgb });
@@ -229,27 +291,34 @@ export default function Home() {
 
         setStatusText("Detecting face landmarks…");
         await faceMesh.send({ image: img });
-      } catch (err: any) {
-        setError(err.message ?? "An unexpected error occurred.");
-        setStatus("error");
-      }
+      } catch (e: any) { setError(e.message ?? "Unexpected error."); setStatus("error"); }
     };
-
-    img.onerror = () => {
-      setError("Could not load the image. Please try another file.");
-      setStatus("error");
-    };
+    img.onerror = () => { setError("Could not load image."); setStatus("error"); };
     img.src = imgUrl;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analyzeToneMutation]);
 
+  // ── Redraw try-on canvas when color changes ──────────────────────────────────
+  useEffect(() => {
+    if (!tryOnCanvasRef.current || !landmarks || !tryOnColor || !imageSrc) return;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      const canvas = tryOnCanvasRef.current!;
+      canvas.width  = img.width;
+      canvas.height = img.height;
+      drawTryOn(canvas, img, landmarks, tryOnColor);
+    };
+    img.src = imageSrc;
+  }, [tryOnColor, landmarks, imageSrc]);
+
+  // ── File upload ───────────────────────────────────────────────────────────────
   const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const file = e.target.files?.[0]; if (!file) return;
     const reader = new FileReader();
     reader.onload = (ev) => ev.target?.result && processImage(ev.target.result as string);
     reader.readAsDataURL(file);
   };
-
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     const file = e.dataTransfer.files?.[0];
@@ -259,151 +328,336 @@ export default function Home() {
     reader.readAsDataURL(file);
   };
 
+  // ── Reset ─────────────────────────────────────────────────────────────────────
   const reset = () => {
-    setImageSrc(null); setResults(null); setError(null); setStatus("idle");
+    setImageSrc(null); setResults(null); setError(null);
+    setStatus("idle"); setLandmarks(null); setTryOnColor(null);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const cfg = results ? undertoneConfig[results.undertone as "warm" | "cool" | "neutral"] : null;
+  const cfg = results ? undertoneConfig[results.undertone as keyof typeof undertoneConfig] : null;
 
+  // Suitability of currently selected try-on color
+  const suitability = tryOnColor && results ? checkSuitability(tryOnColor, results) : null;
+
+  // All palette colors = best + avoid (for try-on, show all so user can compare)
+  const allPaletteColors = results
+    ? [...results.bestClothingColors, ...results.avoidColors]
+    : [];
+
+  // ─────────────────────────────────────────────────────────────────────────────
   return (
     <div className="min-h-screen bg-background text-foreground">
 
       {/* ── Header ── */}
-      <header className="pt-14 pb-10 px-6 text-center max-w-2xl mx-auto">
+      <header className="pt-12 pb-8 px-6 text-center max-w-2xl mx-auto">
         <div className="inline-flex items-center gap-2 bg-primary/10 text-primary text-xs font-semibold px-3 py-1 rounded-full mb-5 tracking-wider uppercase">
           <Sun className="w-3.5 h-3.5" /> Skin Tone Analysis
         </div>
-        <h1 className="text-4xl md:text-5xl font-serif text-foreground mb-4 leading-tight">
-          Discover Your True Colors
-        </h1>
+        <h1 className="text-4xl md:text-5xl font-serif mb-3 leading-tight">Discover Your True Colors</h1>
         <p className="text-base text-muted-foreground leading-relaxed">
-          Upload a selfie in natural light. We analyse your skin's undertone across multiple facial regions
-          and curate a personalised palette for clothing, hair, and makeup.
+          Analyse your skin undertone and try on clothing colors virtually — all in your browser.
         </p>
       </header>
 
-      <main className="max-w-5xl mx-auto px-6 pb-28">
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 pb-28">
 
+        {/* Error banner */}
         {error && (
-          <Alert variant="destructive" className="mb-8 animate-in fade-in slide-in-from-top-4">
+          <Alert variant="destructive" className="mb-6 animate-in fade-in">
             <AlertCircle className="h-4 w-4" />
             <AlertTitle>Analysis failed</AlertTitle>
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
 
-        {/* ── Upload / Image area ── */}
-        {!imageSrc ? (
-          <div
-            data-testid="upload-zone"
-            className="border-2 border-dashed border-primary/25 bg-card hover:bg-secondary/30 hover:border-primary/40 transition-all cursor-pointer rounded-3xl p-14 text-center flex flex-col items-center justify-center min-h-[280px] select-none"
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <div className="w-16 h-16 bg-primary/10 rounded-2xl flex items-center justify-center mb-5">
-              <Upload className="w-7 h-7 text-primary" />
-            </div>
-            <p className="text-lg font-medium mb-1">Drop your selfie here</p>
-            <p className="text-sm text-muted-foreground max-w-xs">
-              or click to browse — JPEG, PNG, or WebP. Natural lighting, no heavy makeup gives the best results.
-            </p>
-            <input
-              ref={fileInputRef}
-              type="file"
-              className="hidden"
-              accept="image/jpeg,image/png,image/webp"
-              onChange={onFileChange}
-              data-testid="input-file"
-            />
-          </div>
-        ) : (
-          <div className="flex flex-col md:flex-row gap-8 items-start mb-10">
-            {/* Photo */}
-            <div className="w-full md:w-72 shrink-0 relative rounded-2xl overflow-hidden shadow-xl bg-muted">
-              <img
-                src={imageSrc}
-                alt="Uploaded selfie"
-                className="w-full h-auto object-cover block"
-                data-testid="img-selfie"
-              />
-              {status === "loading" && (
-                <div className="absolute inset-0 bg-background/75 backdrop-blur-sm flex flex-col items-center justify-center z-10 animate-in fade-in">
-                  <Sparkles className="w-8 h-8 text-primary animate-pulse mb-3" />
-                  <p className="text-sm font-medium">{statusText}</p>
-                </div>
-              )}
+        {/* ── INPUT SECTION ── */}
+        {!imageSrc && (
+          <>
+            {/* Mode tabs */}
+            <div className="flex gap-2 mb-5 justify-center">
+              {(["upload", "camera"] as const).map(mode => (
+                <button
+                  key={mode}
+                  data-testid={`tab-${mode}`}
+                  onClick={() => setInputMode(mode)}
+                  className={`flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-medium transition-all ${
+                    inputMode === mode
+                      ? "bg-primary text-primary-foreground shadow-sm"
+                      : "bg-card border border-border text-muted-foreground hover:bg-secondary/40"
+                  }`}
+                >
+                  {mode === "upload" ? <><Upload className="w-4 h-4" /> Upload photo</> : <><Camera className="w-4 h-4" /> Use camera</>}
+                </button>
+              ))}
             </div>
 
-            {/* Result summary panel */}
-            {status === "success" && results && cfg && (
-              <div className="flex-1 animate-in fade-in slide-in-from-right-6 duration-500">
-                {/* Undertone badge */}
-                <div className={`inline-flex items-center gap-2.5 px-4 py-2 rounded-full mb-5 ${cfg.bg} ${cfg.text}`}>
+            {/* Upload zone */}
+            {inputMode === "upload" && (
+              <div
+                data-testid="upload-zone"
+                className="border-2 border-dashed border-primary/25 bg-card hover:bg-secondary/20 hover:border-primary/40 transition-all cursor-pointer rounded-3xl p-14 text-center flex flex-col items-center justify-center min-h-[260px]"
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={handleDrop}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <div className="w-14 h-14 bg-primary/10 rounded-2xl flex items-center justify-center mb-4">
+                  <Upload className="w-6 h-6 text-primary" />
+                </div>
+                <p className="text-base font-medium mb-1">Drop your selfie here</p>
+                <p className="text-sm text-muted-foreground">or click to browse — JPEG, PNG, WebP</p>
+                <input ref={fileInputRef} type="file" className="hidden" accept="image/jpeg,image/png,image/webp" onChange={onFileChange} />
+              </div>
+            )}
+
+            {/* Camera zone */}
+            {inputMode === "camera" && (
+              <div className="rounded-3xl bg-card border border-border overflow-hidden shadow-sm">
+                {cameraError && (
+                  <div className="p-8 text-center text-sm text-destructive">
+                    <AlertCircle className="w-6 h-6 mx-auto mb-2" />
+                    {cameraError}
+                    <br />
+                    <span className="text-muted-foreground text-xs mt-1 block">
+                      Make sure you allow camera access in your browser.
+                    </span>
+                  </div>
+                )}
+
+                {!cameraActive && !cameraError && (
+                  <div className="p-14 flex flex-col items-center justify-center text-center min-h-[260px]">
+                    <div className="w-14 h-14 bg-primary/10 rounded-2xl flex items-center justify-center mb-4">
+                      <Camera className="w-6 h-6 text-primary" />
+                    </div>
+                    <p className="text-base font-medium mb-3">Take a selfie</p>
+                    <Button onClick={startCamera} className="rounded-full">
+                      <Camera className="w-4 h-4 mr-2" /> Start camera
+                    </Button>
+                  </div>
+                )}
+
+                {cameraActive && (
+                  <div className="relative">
+                    {/* Live preview */}
+                    <video
+                      ref={videoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="w-full max-h-[420px] object-cover block"
+                      style={{ transform: "scaleX(-1)" }} /* Mirror for selfie feel */
+                      data-testid="video-preview"
+                    />
+                    {/* Overlay guide */}
+                    <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                      <div className="w-40 h-52 border-2 border-white/50 rounded-full opacity-60" />
+                    </div>
+                    {/* Controls */}
+                    <div className="absolute bottom-4 left-0 right-0 flex justify-center gap-3">
+                      <button
+                        data-testid="button-capture"
+                        onClick={captureFrame}
+                        className="w-16 h-16 rounded-full bg-white border-4 border-primary shadow-xl flex items-center justify-center hover:scale-105 transition-transform"
+                        title="Capture photo"
+                      >
+                        <Camera className="w-6 h-6 text-primary" />
+                      </button>
+                      <button
+                        onClick={stopCamera}
+                        className="w-10 h-10 rounded-full bg-black/40 text-white flex items-center justify-center self-center hover:bg-black/60 transition-colors text-xs"
+                        title="Cancel"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* ── IMAGE + LOADING ── */}
+        {imageSrc && status === "loading" && (
+          <div className="flex flex-col items-center justify-center py-16 text-center animate-in fade-in">
+            <div className="w-32 h-32 rounded-2xl overflow-hidden shadow-xl mb-6 relative">
+              <img src={imageSrc} alt="" className="w-full h-full object-cover" />
+              <div className="absolute inset-0 bg-background/70 backdrop-blur-sm flex items-center justify-center">
+                <Sparkles className="w-8 h-8 text-primary animate-pulse" />
+              </div>
+            </div>
+            <p className="text-sm font-medium text-foreground">{statusText}</p>
+            <p className="text-xs text-muted-foreground mt-1">This may take a few seconds…</p>
+          </div>
+        )}
+
+        {/* ── RESULTS ── */}
+        {status === "success" && results && cfg && (
+          <div className="animate-in fade-in duration-500">
+
+            {/* ── Summary row ── */}
+            <div className="flex flex-col md:flex-row gap-6 mb-10 items-start">
+              {/* Thumbnail */}
+              <div className="w-full md:w-52 shrink-0 rounded-2xl overflow-hidden shadow-lg">
+                <img src={imageSrc!} alt="Your selfie" className="w-full h-auto object-cover block" />
+              </div>
+
+              {/* Undertone summary */}
+              <div className="flex-1">
+                <div className={`inline-flex items-center gap-2.5 px-4 py-2 rounded-full mb-4 ${cfg.bg} ${cfg.text}`}>
                   <span className="w-3 h-3 rounded-full" style={{ backgroundColor: cfg.dot }} />
                   <span className="font-semibold">{cfg.label} Undertone</span>
                 </div>
-
-                <p className="text-sm text-muted-foreground mb-4">{cfg.tagline}</p>
-                <p className="text-foreground/90 leading-relaxed mb-6">{results.description}</p>
-
-                {/* Colour data pills */}
-                <div className="flex flex-wrap gap-3 mb-6">
+                <p className="text-xs text-muted-foreground mb-3">{cfg.tagline}</p>
+                <p className="text-sm text-foreground/90 leading-relaxed mb-4">{results.description}</p>
+                <div className="flex flex-wrap gap-2.5 mb-5">
                   <DataPill
                     swatch={`rgb(${results.dominantRgb.r},${results.dominantRgb.g},${results.dominantRgb.b})`}
                     label="Skin sample"
                     value={`RGB (${results.dominantRgb.r}, ${results.dominantRgb.g}, ${results.dominantRgb.b})`}
                   />
-                  <DataPill
-                    swatch={null}
-                    label="HSV"
-                    value={`${results.hsv.h}° · ${results.hsv.s}% · ${results.hsv.v}%`}
-                  />
+                  <DataPill swatch={null} label="HSV" value={`${results.hsv.h}° · ${results.hsv.s}% · ${results.hsv.v}%`} />
                 </div>
-
-                <Button
-                  data-testid="button-reset"
-                  onClick={reset}
-                  variant="outline"
-                  className="rounded-full"
-                >
-                  <RefreshCw className="w-4 h-4 mr-2" />
-                  Try another photo
+                <Button onClick={reset} variant="outline" className="rounded-full">
+                  <RefreshCw className="w-4 h-4 mr-2" /> Try another photo
                 </Button>
               </div>
-            )}
+            </div>
 
-            {status !== "loading" && status !== "success" && (
-              <Button onClick={reset} variant="ghost" className="mt-2">Start over</Button>
-            )}
-          </div>
-        )}
+            {/* ── Virtual Try-On ── */}
+            <div className="mb-14 bg-secondary/30 rounded-3xl border border-secondary/50 p-6 md:p-8">
+              <div className="flex items-center gap-2.5 mb-2">
+                <div className="w-9 h-9 rounded-xl bg-primary/10 flex items-center justify-center">
+                  <Shirt className="w-5 h-5 text-primary" />
+                </div>
+                <h3 className="text-xl font-serif font-medium">Virtual Color Try-On</h3>
+              </div>
+              <p className="text-sm text-muted-foreground mb-6">
+                Select a color below to see it draped on your photo. Best-match colors are highlighted.
+              </p>
 
-        {/* ── Full results ── */}
-        {status === "success" && results && (
-          <div className="space-y-14 animate-in fade-in slide-in-from-bottom-6 duration-600">
+              <div className="flex flex-col lg:flex-row gap-6 items-start">
+                {/* Canvas */}
+                <div className="w-full lg:w-64 shrink-0 relative rounded-2xl overflow-hidden shadow-lg bg-muted aspect-[3/4] flex items-center justify-center">
+                  {tryOnColor ? (
+                    <canvas
+                      ref={tryOnCanvasRef}
+                      className="w-full h-full object-cover"
+                      data-testid="canvas-tryon"
+                    />
+                  ) : (
+                    <div className="text-center p-4">
+                      <img
+                        src={imageSrc!}
+                        alt="Your photo"
+                        className="w-full h-full object-cover absolute inset-0 rounded-2xl"
+                      />
+                      <div className="absolute inset-0 bg-background/60 flex items-center justify-center rounded-2xl">
+                        <p className="text-sm font-medium text-foreground/80 px-4">
+                          Pick a color to see the try-on
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
-            {/* Clothing */}
+                {/* Palette & suitability */}
+                <div className="flex-1">
+                  {/* Suitability verdict */}
+                  {tryOnColor && suitability && (
+                    <div className={`flex items-center gap-3 rounded-2xl px-5 py-3.5 mb-5 ${
+                      suitability === "best"
+                        ? "bg-green-50 border border-green-200"
+                        : suitability === "avoid"
+                        ? "bg-red-50 border border-red-200"
+                        : "bg-muted border border-border"
+                    }`}>
+                      {suitability === "best"  && <CheckCircle2 className="w-5 h-5 text-green-600 shrink-0" />}
+                      {suitability === "avoid" && <XCircle      className="w-5 h-5 text-red-500   shrink-0" />}
+                      {suitability === "neutral" && <Sparkles   className="w-5 h-5 text-muted-foreground shrink-0" />}
+                      <div>
+                        <p className={`font-semibold text-sm ${
+                          suitability === "best"  ? "text-green-700"
+                          : suitability === "avoid" ? "text-red-600"
+                          : "text-foreground"}`}>
+                          {suitability === "best"    && "This color suits you!"}
+                          {suitability === "avoid"   && "This color may not suit you."}
+                          {suitability === "neutral" && "This color works for most undertones."}
+                        </p>
+                        <p className="text-xs text-muted-foreground mt-0.5">
+                          {suitability === "best"    && "It complements your undertone beautifully."}
+                          {suitability === "avoid"   && "It may clash with your skin's natural hue."}
+                          {suitability === "neutral" && "Not on either list — a flexible choice."}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Color palette grid */}
+                  <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-3">
+                    Tap a color to try it on
+                  </p>
+                  <div className="grid grid-cols-5 sm:grid-cols-6 gap-2.5">
+                    {allPaletteColors.map((c, i) => {
+                      const suit = checkSuitability(c.hex, results);
+                      const isSelected = tryOnColor === c.hex;
+                      return (
+                        <button
+                          key={i}
+                          data-testid={`tryon-color-${c.hex.replace("#","")}`}
+                          onClick={() => setTryOnColor(c.hex)}
+                          title={c.name}
+                          className={`group relative rounded-xl overflow-hidden transition-all duration-200 ${
+                            isSelected
+                              ? "ring-2 ring-offset-2 ring-primary scale-105 shadow-md"
+                              : "hover:scale-105 hover:shadow-sm"
+                          }`}
+                        >
+                          <div className="aspect-square" style={{ backgroundColor: c.hex }} />
+                          {/* Best / avoid indicator */}
+                          {suit === "best" && (
+                            <div className="absolute top-1 right-1 w-3.5 h-3.5 bg-green-400 rounded-full border border-white shadow-sm" title="Best match" />
+                          )}
+                          {suit === "avoid" && (
+                            <div className="absolute top-1 right-1 w-3.5 h-3.5 bg-red-400 rounded-full border border-white shadow-sm" title="Avoid" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex gap-3 mt-3 text-xs text-muted-foreground">
+                    <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-green-400 inline-block" /> Best match</span>
+                    <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-red-400   inline-block" /> Avoid</span>
+                  </div>
+
+                  {tryOnColor && (
+                    <button
+                      onClick={() => setTryOnColor(null)}
+                      className="mt-4 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                    >
+                      Clear try-on
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* ── Best clothing colours ── */}
             <Section icon={<Shirt className="w-5 h-5 text-primary" />} title="Best Clothing Colors">
               <SwatchGrid swatches={results.bestClothingColors} />
             </Section>
 
-            {/* Avoid */}
-            <Section
-              icon={<Ban className="w-5 h-5 text-muted-foreground" />}
-              title="Colors to Avoid"
-              muted
-            >
+            {/* ── Avoid ── */}
+            <Section icon={<Ban className="w-5 h-5 text-muted-foreground" />} title="Colors to Avoid" muted>
               <SwatchGrid swatches={results.avoidColors} muted />
             </Section>
 
-            {/* Hair */}
+            {/* ── Hair ── */}
             <Section icon={<Scissors className="w-5 h-5 text-primary" />} title="Hair Color Suggestions">
-              <SwatchGrid swatches={results.hairColorSuggestions} wide />
+              <SwatchGrid swatches={results.hairColorSuggestions} cols={5} />
             </Section>
 
-            {/* Makeup */}
+            {/* ── Makeup ── */}
             <Section icon={<Brush className="w-5 h-5 text-primary" />} title="Makeup Harmony">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <MakeupCard label="Foundation" desc={results.makeupSuggestions.foundation} />
@@ -412,7 +666,6 @@ export default function Home() {
                 <MakeupCard label="Eyeshadow"  desc={results.makeupSuggestions.eyeshadow} />
               </div>
             </Section>
-
           </div>
         )}
       </main>
@@ -420,13 +673,13 @@ export default function Home() {
   );
 }
 
-// ─── Sub-components ───────────────────────────────────────────────────────────
+// ─── Sub-components ────────────────────────────────────────────────────────────
 
 function DataPill({ swatch, label, value }: { swatch: string | null; label: string; value: string }) {
   return (
-    <div className="flex items-center gap-2.5 bg-card border border-border rounded-xl px-4 py-2.5 shadow-sm text-sm">
-      {swatch && <span className="w-5 h-5 rounded-full shrink-0 border border-black/10" style={{ backgroundColor: swatch }} />}
-      <span className="text-muted-foreground">{label}</span>
+    <div className="flex items-center gap-2 bg-card border border-border rounded-xl px-3.5 py-2 shadow-sm text-sm">
+      {swatch && <span className="w-4 h-4 rounded-full shrink-0 border border-black/10" style={{ backgroundColor: swatch }} />}
+      <span className="text-muted-foreground text-xs">{label}</span>
       <span className="font-medium font-mono text-xs">{value}</span>
     </div>
   );
@@ -434,21 +687,14 @@ function DataPill({ swatch, label, value }: { swatch: string | null; label: stri
 
 function Section({
   icon, title, muted = false, children,
-}: {
-  icon: React.ReactNode;
-  title: string;
-  muted?: boolean;
-  children: React.ReactNode;
-}) {
+}: { icon: React.ReactNode; title: string; muted?: boolean; children: React.ReactNode }) {
   return (
-    <div>
+    <div className="mb-12">
       <div className="flex items-center gap-2.5 mb-5">
         <div className={`w-9 h-9 rounded-xl flex items-center justify-center ${muted ? "bg-muted" : "bg-primary/10"}`}>
           {icon}
         </div>
-        <h3 className={`text-xl font-serif font-medium ${muted ? "text-muted-foreground" : "text-foreground"}`}>
-          {title}
-        </h3>
+        <h3 className={`text-xl font-serif font-medium ${muted ? "text-muted-foreground" : "text-foreground"}`}>{title}</h3>
       </div>
       {children}
     </div>
@@ -456,36 +702,24 @@ function Section({
 }
 
 function SwatchGrid({
-  swatches,
-  muted = false,
-  wide = false,
-}: {
-  swatches: Array<{ name: string; hex: string }>;
-  muted?: boolean;
-  wide?: boolean;
-}) {
+  swatches, muted = false, cols = 5,
+}: { swatches: Array<{ name: string; hex: string }>; muted?: boolean; cols?: number }) {
+  const gridClass = cols === 5 ? "grid-cols-3 sm:grid-cols-5" : "grid-cols-3 sm:grid-cols-4 md:grid-cols-5";
   return (
-    <div className={`grid gap-3 ${wide ? "grid-cols-3 sm:grid-cols-5" : "grid-cols-3 sm:grid-cols-4 md:grid-cols-5"}`}>
-      {swatches.map((c, i) => (
-        <SwatchCard key={i} name={c.name} hex={c.hex} muted={muted} />
-      ))}
+    <div className={`grid gap-3 ${gridClass}`}>
+      {swatches.map((c, i) => <SwatchCard key={i} name={c.name} hex={c.hex} muted={muted} />)}
     </div>
   );
 }
 
 function SwatchCard({ name, hex, muted }: { name: string; hex: string; muted?: boolean }) {
   return (
-    <div
-      data-testid={`card-swatch-${hex.replace("#", "")}`}
-      className={`group rounded-2xl overflow-hidden border transition-all duration-200 hover:-translate-y-1 hover:shadow-md ${
-        muted ? "border-border/60 opacity-80 hover:opacity-100" : "border-border shadow-sm"
-      }`}
-    >
-      {/* Large colour block */}
+    <div className={`rounded-2xl overflow-hidden border transition-all duration-200 hover:-translate-y-1 hover:shadow-md ${
+      muted ? "border-border/60 opacity-80 hover:opacity-100" : "border-border shadow-sm"
+    }`}>
       <div className="aspect-[4/3] w-full" style={{ backgroundColor: hex }} />
-      {/* Info */}
       <div className="bg-card px-3 py-2.5">
-        <p className="text-xs font-semibold leading-tight text-card-foreground">{name}</p>
+        <p className="text-xs font-semibold text-card-foreground leading-tight">{name}</p>
         <p className="text-[10px] font-mono text-muted-foreground mt-0.5">{hex}</p>
       </div>
     </div>
