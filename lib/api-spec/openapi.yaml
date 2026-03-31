@@ -1,15 +1,16 @@
 openapi: 3.1.0
 info:
-  # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: API specification
+  description: ToneMatch AI API specification
 servers:
   - url: /api
     description: Base API path
 tags:
   - name: health
     description: Health operations
+  - name: tone
+    description: Skin tone analysis
 paths:
   /healthz:
     get:
@@ -24,6 +25,31 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+  /analyze-tone:
+    post:
+      operationId: analyzeTone
+      tags: [tone]
+      summary: Analyze skin tone from RGB values
+      description: Takes dominant skin RGB values and returns undertone classification with color recommendations
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnalyzeToneRequest"
+      responses:
+        "200":
+          description: Skin tone analysis result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnalyzeToneResult"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 components:
   schemas:
     HealthStatus:
@@ -33,4 +59,107 @@ components:
           type: string
       required:
         - status
-
+    AnalyzeToneRequest:
+      type: object
+      properties:
+        r:
+          type: number
+          description: Red channel (0-255)
+        g:
+          type: number
+          description: Green channel (0-255)
+        b:
+          type: number
+          description: Blue channel (0-255)
+      required:
+        - r
+        - g
+        - b
+    ColorSwatch:
+      type: object
+      properties:
+        name:
+          type: string
+        hex:
+          type: string
+      required:
+        - name
+        - hex
+    AnalyzeToneResult:
+      type: object
+      properties:
+        undertone:
+          type: string
+          enum: [warm, cool, neutral]
+        description:
+          type: string
+        bestClothingColors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ColorSwatch"
+        avoidColors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ColorSwatch"
+        hairColorSuggestions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ColorSwatch"
+        makeupSuggestions:
+          type: object
+          properties:
+            foundation:
+              type: string
+            blush:
+              type: string
+            lipColor:
+              type: string
+            eyeshadow:
+              type: string
+          required:
+            - foundation
+            - blush
+            - lipColor
+            - eyeshadow
+        dominantRgb:
+          type: object
+          properties:
+            r:
+              type: number
+            g:
+              type: number
+            b:
+              type: number
+          required:
+            - r
+            - g
+            - b
+        hsv:
+          type: object
+          properties:
+            h:
+              type: number
+            s:
+              type: number
+            v:
+              type: number
+          required:
+            - h
+            - s
+            - v
+      required:
+        - undertone
+        - description
+        - bestClothingColors
+        - avoidColors
+        - hairColorSuggestions
+        - makeupSuggestions
+        - dominantRgb
+        - hsv
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
