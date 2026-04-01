@@ -301,18 +301,30 @@ function drawTryOn(
   const faceW      = Math.abs(px(jawR) - px(jawL));      // face width in canvas px
   const centerX    = (px(jawL) + px(jawR)) / 2;
 
-  // ── 3. Clothing keypoints ────────────────────────────────────────────────────
-  // Collarbone: 0.42 heads below chin — but clamped so it's never below 75%
-  // of the canvas height (ensures clothing is always visible even in headshots).
-  const rawCollarY  = chinPy + faceH * 0.42;
-  const collarY     = Math.min(rawCollarY, CH * 0.75);
-  const shoulderY   = collarY  + faceH * 0.43;          // shoulder tips
-  const clothingBot = CH;                                // always fill to bottom
+  // ── 3. Drape keypoints ───────────────────────────────────────────────────────
+  // Matches professional colour-analysis draping style: a wide cape/shawl at
+  // the collarbone, neck fully exposed via a smooth U-notch at the top.
+  //
+  //   neckTopY ──   ╔═════╗   ← U-notch (neck visible above this)
+  //   collarY  ──  ╝       ╚  ← wide cape top at collarbone level
+  //               |         |
+  //               └─────────┘  ← canvas bottom (fans out toward hem)
+  //
+  // Collarbone: 0.38 heads below chin, clamped so overlay is always visible
+  const rawCollarY = chinPy + faceH * 0.38;
+  const collarY    = Math.min(rawCollarY, CH * 0.72);
 
-  // Widths at each zone
-  const halfNecklineW = Math.max(faceW * 0.55, CW * 0.12);      // crew-neck opening
-  const halfShoulderW = Math.min(faceW * 1.05, CW * 0.48);      // shoulder width
-  const halfHemW      = Math.min(faceW * 1.15, CW * 0.50);      // full torso at hem
+  // Top of the U-notch — just below chin, exposing the full neck
+  const rawNeckTopY = chinPy + faceH * 0.10;
+  const neckTopY    = Math.min(rawNeckTopY, collarY - 5);
+
+  // Natural throat-curve dip between neckTopY and collarY
+  const neckDipY = neckTopY + (collarY - neckTopY) * 0.40;
+
+  // Half-widths at each zone
+  const halfNeckW     = Math.max(faceW * 0.22, 18);
+  const halfDrapeTopW = Math.min(faceW * 0.92, CW * 0.46);
+  const halfDrapeBotW = Math.min(faceW * 1.35, CW * 0.49);
 
   // ── 4. Parse hex colour ──────────────────────────────────────────────────────
   const n  = parseInt(hex.slice(1), 16);
@@ -321,70 +333,84 @@ function drawTryOn(
   const bb = n & 255;
 
   // ── 5. Gradient ──────────────────────────────────────────────────────────────
-  const grad = ctx.createLinearGradient(centerX, collarY, centerX, clothingBot);
-  grad.addColorStop(0,    `rgba(${rr},${gg},${bb},0.85)`);
-  grad.addColorStop(0.25, `rgba(${rr},${gg},${bb},0.80)`);
-  grad.addColorStop(0.70, `rgba(${rr},${gg},${bb},0.75)`);
+  const grad = ctx.createLinearGradient(centerX, collarY, centerX, CH);
+  grad.addColorStop(0,    `rgba(${rr},${gg},${bb},0.88)`);
+  grad.addColorStop(0.25, `rgba(${rr},${gg},${bb},0.82)`);
+  grad.addColorStop(0.70, `rgba(${rr},${gg},${bb},0.76)`);
   grad.addColorStop(1,    `rgba(${rr},${gg},${bb},0.68)`);
 
-  // ── 6. Draw shirt silhouette ─────────────────────────────────────────────────
-  //
-  //       ╔═══════╗   ← crew-neck arc (collarY)
-  //      ╱         ╲  ← shoulder slope curves
-  //     │           │ ← torso (straight sides)
-  //     └───────────┘ ← hem (CH)
-  //
+  // ── 6. Draw drape silhouette ──────────────────────────────────────────────────
   ctx.save();
   ctx.beginPath();
 
-  // Crew-neck arc across the top (dips slightly in the centre)
-  ctx.moveTo(centerX - halfNecklineW, collarY);
+  // Start: left outer top corner (collarbone level, wide)
+  ctx.moveTo(centerX - halfDrapeTopW, collarY);
+
+  // Left shoulder → left neck edge: sweep inward & upward
   ctx.bezierCurveTo(
-    centerX - halfNecklineW * 0.3, collarY + faceH * 0.05,
-    centerX + halfNecklineW * 0.3, collarY + faceH * 0.05,
-    centerX + halfNecklineW,       collarY,
+    centerX - halfDrapeTopW * 0.55, collarY,
+    centerX - halfNeckW * 1.6,      neckDipY,
+    centerX - halfNeckW,            neckTopY,
   );
 
-  // Right: neckline → shoulder (outward curve)
+  // U-notch across the neck opening (gentle concave arc)
   ctx.bezierCurveTo(
-    centerX + halfNecklineW + (halfShoulderW - halfNecklineW) * 0.55, collarY + (shoulderY - collarY) * 0.4,
-    centerX + halfShoulderW,                                           shoulderY,
-    centerX + halfShoulderW,                                           shoulderY,
+    centerX - halfNeckW * 0.3, neckTopY + (collarY - neckTopY) * 0.32,
+    centerX + halfNeckW * 0.3, neckTopY + (collarY - neckTopY) * 0.32,
+    centerX + halfNeckW,       neckTopY,
   );
 
-  // Right torso down to hem
-  ctx.lineTo(centerX + halfHemW, clothingBot);
+  // Right neck edge → right outer top: sweep outward & downward
+  ctx.bezierCurveTo(
+    centerX + halfNeckW * 1.6,      neckDipY,
+    centerX + halfDrapeTopW * 0.55, collarY,
+    centerX + halfDrapeTopW,        collarY,
+  );
+
+  // Right side: outer top → hem (slight outward flare)
+  ctx.bezierCurveTo(
+    centerX + halfDrapeTopW + (halfDrapeBotW - halfDrapeTopW) * 0.4, collarY + (CH - collarY) * 0.5,
+    centerX + halfDrapeBotW, CH * 0.88,
+    centerX + halfDrapeBotW, CH,
+  );
 
   // Hem
-  ctx.lineTo(centerX - halfHemW, clothingBot);
+  ctx.lineTo(centerX - halfDrapeBotW, CH);
 
-  // Left torso up to shoulder
-  ctx.lineTo(centerX - halfShoulderW, shoulderY);
-
-  // Left: shoulder → neckline (inward curve)
+  // Left side: hem → outer top (mirror)
   ctx.bezierCurveTo(
-    centerX - halfShoulderW,                                           shoulderY,
-    centerX - halfNecklineW - (halfShoulderW - halfNecklineW) * 0.55, collarY + (shoulderY - collarY) * 0.4,
-    centerX - halfNecklineW,                                           collarY,
+    centerX - halfDrapeBotW, CH * 0.88,
+    centerX - halfDrapeTopW - (halfDrapeBotW - halfDrapeTopW) * 0.4, collarY + (CH - collarY) * 0.5,
+    centerX - halfDrapeTopW, collarY,
   );
 
   ctx.closePath();
 
-  ctx.shadowBlur  = faceH * 0.05;
-  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.22)`;
+  ctx.shadowBlur  = faceH * 0.04;
+  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.20)`;
   ctx.fillStyle   = grad;
   ctx.fill();
 
-  // Subtle neckline highlight rim
+  // Fabric-edge highlight along the top of the drape
   ctx.shadowBlur  = 0;
-  ctx.strokeStyle = `rgba(255,255,255,0.22)`;
-  ctx.lineWidth   = Math.max(faceH * 0.009, 1);
+  ctx.strokeStyle = `rgba(255,255,255,0.20)`;
+  ctx.lineWidth   = Math.max(faceH * 0.008, 1.5);
   ctx.beginPath();
-  ctx.moveTo(centerX - halfNecklineW, collarY);
+  ctx.moveTo(centerX - halfDrapeTopW, collarY);
   ctx.bezierCurveTo(
-    centerX - halfNecklineW * 0.3, collarY + faceH * 0.05,
-    centerX + halfNecklineW * 0.3, collarY + faceH * 0.05,
-    centerX + halfNecklineW,       collarY,
+    centerX - halfDrapeTopW * 0.55, collarY,
+    centerX - halfNeckW * 1.6,      neckDipY,
+    centerX - halfNeckW,            neckTopY,
+  );
+  ctx.bezierCurveTo(
+    centerX - halfNeckW * 0.3, neckTopY + (collarY - neckTopY) * 0.32,
+    centerX + halfNeckW * 0.3, neckTopY + (collarY - neckTopY) * 0.32,
+    centerX + halfNeckW,       neckTopY,
+  );
+  ctx.bezierCurveTo(
+    centerX + halfNeckW * 1.6,      neckDipY,
+    centerX + halfDrapeTopW * 0.55, collarY,
+    centerX + halfDrapeTopW,        collarY,
   );
   ctx.stroke();
 
