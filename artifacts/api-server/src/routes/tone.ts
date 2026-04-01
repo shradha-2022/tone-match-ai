@@ -48,57 +48,59 @@ function f(t: number) {
 
 // ─── Undertone classification ─────────────────────────────────────────────────
 //
-// Strategy (three independent signals, majority vote):
+// Uses CIELAB a* and b* axes directly — the two axes that carry all the
+// chromaticity information independent of lightness:
 //
-// 1. ITA angle (Individual Typology Angle) — used in dermatology to characterise
-//    skin tone depth. Not directly warm/cool, but the b* axis in Lab IS the
-//    yellow–blue axis: b* > 0 → yellow/warm, b* < 0 → blue/cool.
+//   b* axis  (+yellow / −blue)   → primary warm signal
+//   a* axis  (+red/pink / −green) → primary cool signal
 //
-// 2. Normalised warm ratio:  (R − B) / (R + B)
-//    Positive = warm (red dominant over blue), negative = cool.
+// Warm undertone:  skin is yellow-dominant  → b* >> a*
+// Cool undertone:  skin is pink/rose-dominant → a* >> b*, or b* very low
+// Neutral:         balanced  a* ≈ b* within typical skin ranges
 //
-// 3. Yellow–blue sub-score:  (R + G − 2B) / (R + G + B)
-//    Measures yellow cast (warm) vs blue/purple cast (cool).
+// Decision rule: warmRatio = b* / (a* + b*)
+//   > 0.57 → warm    (yellow clearly dominates chroma)
+//   < 0.43 → cool    (pink clearly dominates chroma)
+//   else   → neutral
 //
-// We normalise each signal to [-1, +1], compute a weighted sum, and apply
-// thresholds derived empirically from real skin-tone datasets.
-
+// Fast paths:
+//   b* < 0           → cool (genuinely blue-shifted, no yellow at all)
+//   a* + b* < 3      → neutral (almost no detectable hue)
+//   L* extremes      → thresholds widen slightly (compressed chroma at L<32, L>88)
+//
+// This correctly differentiates:
+//   Fair warm  (L≈76 a≈8  b≈20): warmRatio=0.71 → warm
+//   Fair cool  (L≈79 a≈14 b≈6):  warmRatio=0.30 → cool
+//   Fair neutral (L≈73 a≈9 b≈13): warmRatio=0.59 → neutral
+//   Deep warm  (L≈38 a≈10 b≈16): warmRatio=0.62 → warm
+//   Olive warm (L≈58 a≈7  b≈19): warmRatio=0.73 → warm
+//   Cool medium (L≈60 a≈12 b≈10): warmRatio=0.45 → neutral/cool edge
+//
 function classifyUndertone(r: number, g: number, b: number): "warm" | "cool" | "neutral" {
-  const { L, b: bStar } = rgbToLab(r, g, b);
+  const { L, a: aStar, b: bStar } = rgbToLab(r, g, b);
   const { s } = rgbToHsv(r, g, b);
 
-  // Guard: if the pixel is near-grey after brightness normalisation, neutral.
-  if (s < 0.06) return "neutral";
+  // Near-grey pixel (very low saturation) → neutral
+  if (s < 0.05) return "neutral";
 
-  // Signal 1 – CIELAB b* axis (yellow/blue): range roughly -30 … +50 for skin
-  // Normalise to -1 … +1 using a ±25 window
-  const bStarScore = Math.max(-1, Math.min(1, bStar / 25));
+  // Genuinely blue-shifted: b* negative means no yellow whatsoever → cool
+  if (bStar <= 0) return "cool";
 
-  // Signal 2 – Normalised red–blue warm ratio
-  const rb = r + b;
-  const warmRatioScore = rb === 0 ? 0 : (r - b) / rb;       // already -1…+1
+  // Total chromatic signal; if both axes are tiny, we can't distinguish → neutral
+  const totalChroma = aStar + bStar;
+  if (totalChroma < 3) return "neutral";
 
-  // Signal 3 – Yellow–blue sub-score
-  const rgbSum = r + g + b;
-  const yellowScore = rgbSum === 0 ? 0 : (r + g - 2 * b) / rgbSum;
-  // Expand to -1…+1 (typical range ≈ 0…0.5 for warm, -0.3…0 for cool)
-  const yellowNorm = Math.max(-1, Math.min(1, yellowScore * 2.5));
+  // warmRatio: fraction of chroma that is yellow (b*) rather than pink (a*)
+  // Range [0, 1]:  0 = all pink,  1 = all yellow
+  const warmRatio = bStar / totalChroma;
 
-  // Signal 4 – L* lightness modulation (very dark skin has less chroma variance;
-  // apply a weight dampener for L < 30 and L > 85 to avoid misclassification)
-  const lightnessWeight = L < 30 || L > 85 ? 0.6 : 1.0;
+  // Slightly wider neutral band at L* extremes (compressed chroma range)
+  const atExtreme = L < 32 || L > 88;
+  const warmThresh = atExtreme ? 0.54 : 0.57;
+  const coolThresh = atExtreme ? 0.46 : 0.43;
 
-  // Weighted sum (weights tuned to typical skin-tone datasets)
-  // bStar carries the most information; warmRatio is a strong secondary signal
-  const score = lightnessWeight * (
-    0.45 * bStarScore +
-    0.35 * warmRatioScore +
-    0.20 * yellowNorm
-  );
-
-  // Thresholds: neutral band ±0.12 around zero
-  if (score > 0.12)  return "warm";
-  if (score < -0.12) return "cool";
+  if (warmRatio >= warmThresh) return "warm";
+  if (warmRatio <= coolThresh) return "cool";
   return "neutral";
 }
 

@@ -29,7 +29,7 @@ const FOREHEAD_TOP = 10;   // top-centre of forehead — used to measure face he
 // ─── Pixel helpers ─────────────────────────────────────────────────────────────
 function sampleRegion(
   data: Uint8ClampedArray, imgW: number, imgH: number,
-  cx: number, cy: number, radius = 8,
+  cx: number, cy: number, radius: number,
 ): Array<[number, number, number]> {
   const pixels: Array<[number, number, number]> = [];
   for (let dy = -radius; dy <= radius; dy++) {
@@ -38,11 +38,12 @@ function sampleRegion(
       const px = cx + dx, py = cy + dy;
       if (px < 0 || px >= imgW || py < 0 || py >= imgH) continue;
       const i = (py * imgW + px) * 4;
-      const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
+      const r = data[i], g = data[i + 1], b = data[i + 2];
       const max = Math.max(r, g, b) / 255;
       const min = Math.min(r, g, b) / 255;
       const v = max, s = max === 0 ? 0 : (max - min) / max;
-      if (v < 0.20 || v > 0.96 || s < 0.04) continue; // reject shadows/highlights/grey
+      // Reject deep shadows, blown-out highlights, and near-grey pixels
+      if (v < 0.18 || v > 0.97 || s < 0.03) continue;
       pixels.push([r, g, b]);
     }
   }
@@ -55,31 +56,39 @@ function median(arr: number[]): number {
   return s.length % 2 ? s[Math.floor(s.length / 2)] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 }
 
-function normaliseBrightness(pixels: Array<[number, number, number]>, target = 160): Array<[number, number, number]> {
-  return pixels.map(([r, g, b]) => {
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (!lum) return [r, g, b];
-    const k = target / lum;
-    return [Math.min(255, r * k), Math.min(255, g * k), Math.min(255, b * k)] as [number, number, number];
-  });
-}
-
+// Extract the representative skin colour from MediaPipe landmarks.
+// ── Why no brightness normalisation ──────────────────────────────────────────
+// Normalising each pixel to a fixed luminance target (a common mistake)
+// compresses the warm/cool signal: after normalisation, warm amber skin and
+// cool-pink skin can produce almost identical a*/b* values in CIELAB because
+// the sRGB→Lab transform is non-linear.  Using the raw median preserves the
+// actual hue ratios that the CIELAB classifier needs.
+//
+// ── Adaptive radius ──────────────────────────────────────────────────────────
+// A fixed 8-px radius is invisible on a 4000-px-wide phone photo.  We set
+// radius to 2.5% of the face width (jaw-to-jaw distance), giving roughly
+// 50 px on a 2000-px face — large enough to collect reliable statistics.
 function extractSkinRgb(
   lms: Array<{ x: number; y: number; z: number }>,
   data: Uint8ClampedArray, w: number, h: number,
 ) {
+  // Adaptive radius: 2.5% of the jaw-to-jaw face width
+  const jawL = lms[127], jawR = lms[356];
+  const faceWidthPx = jawL && jawR ? Math.abs(jawR.x - jawL.x) * w : 0;
+  const radius = Math.max(8, Math.round(faceWidthPx * 0.025));
+
   let all: Array<[number, number, number]> = [];
   for (const ids of Object.values(SKIN_REGIONS))
     for (const id of ids) {
       const lm = lms[id]; if (!lm) continue;
-      all = all.concat(sampleRegion(data, w, h, Math.round(lm.x * w), Math.round(lm.y * h)));
+      all = all.concat(sampleRegion(data, w, h, Math.round(lm.x * w), Math.round(lm.y * h), radius));
     }
   if (all.length < 10) return null;
-  const norm = normaliseBrightness(all);
+  // Raw median — no brightness adjustment.  The hue ratios are preserved.
   return {
-    r: Math.round(median(norm.map(p => p[0]))),
-    g: Math.round(median(norm.map(p => p[1]))),
-    b: Math.round(median(norm.map(p => p[2]))),
+    r: Math.round(median(all.map(p => p[0]))),
+    g: Math.round(median(all.map(p => p[1]))),
+    b: Math.round(median(all.map(p => p[2]))),
   };
 }
 
@@ -534,6 +543,27 @@ export default function Home() {
             return;
           }
           const lms = fr.multiFaceLandmarks[0];
+
+          // ── Photo validation ──────────────────────────────────────────────
+          // Require a selfie: face must be between 12% and 78% of image height,
+          // and the chin must sit above 88% so shoulders are plausibly in frame.
+          const foreheadFrac = lms[10]?.y ?? 0;
+          const chinFrac     = lms[152]?.y ?? 1;
+          const faceHFrac    = chinFrac - foreheadFrac;
+
+          if (faceHFrac < 0.12) {
+            setError("Face is too small in the photo. Please upload a selfie where your face and shoulders fill most of the frame.");
+            setStatus("error"); return;
+          }
+          if (faceHFrac > 0.78) {
+            setError("Photo is too zoomed in — we can't see your shoulders. Please use a selfie that shows from your forehead down to your shoulders.");
+            setStatus("error"); return;
+          }
+          if (chinFrac > 0.88) {
+            setError("Your chin is too close to the bottom of the photo. Please use a selfie that includes your shoulders below your face.");
+            setStatus("error"); return;
+          }
+
           setLandmarks(lms);
 
           // Copy img reference so try-on can use it later
