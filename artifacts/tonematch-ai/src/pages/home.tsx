@@ -248,18 +248,14 @@ function analyzeColorHarmony(
 }
 
 // ─── Try-on overlay renderer ───────────────────────────────────────────────────
-// Draws the captured image + a colour drape that is anchored to the face.
+// Draws the captured image + a clothing colour drape starting at the COLLARBONE,
+// leaving the throat/neck skin fully visible above it.
 //
-// Strategy: measure actual face height (forehead→chin) in pixels, then use
-// standard human-body proportion ratios to derive neck, shoulder, and torso
-// positions.  This makes the overlay correct whether the face is a small
-// thumbnail or fills the entire frame.
-//
-// Proportion ratios (head = 1 unit):
-//   neck length       ≈ 0.45 heads below chin
-//   shoulder line     ≈ 0.85 heads below chin
-//   shoulder width    ≈ 2.1× face width (bishoulder / bizygomatic ratio)
-//   collar half-width ≈ 0.32× face width (neck is ~64% of face width)
+// Human proportion ratios used (1 head = forehead-to-chin distance):
+//   collarbone      ≈ chin + 0.42 heads  → where a crew-neck shirt starts
+//   shoulder tips   ≈ chin + 0.85 heads  → lateral spread of shoulders
+//   torso bottom    ≈ chin + 3.0  heads  → clipped to canvas bottom
+//   shoulder width  ≈ 2.1× face width
 //
 function drawTryOn(
   canvas: HTMLCanvasElement,
@@ -272,115 +268,117 @@ function drawTryOn(
   ctx.clearRect(0, 0, W, H);
   ctx.drawImage(img, 0, 0, W, H);
 
-  // ── Measure face from landmarks ──────────────────────────────────────────────
+  // ── 1. Measure the face ──────────────────────────────────────────────────────
   const forehead = lms[FOREHEAD_TOP];
   const chin     = lms[CHIN_TIP];
   const jawL     = lms[JAW_LEFT];
   const jawR     = lms[JAW_RIGHT];
-  if (!chin || !jawL || !jawR || !forehead) return;
+  if (!forehead || !chin || !jawL || !jawR) return;
 
-  // All coordinates converted to pixel space
   const foreheadY = forehead.y * H;
   const chinY     = chin.y     * H;
-  const faceH     = Math.max(chinY - foreheadY, 1);   // face height in pixels
-  const faceW     = Math.abs(jawR.x - jawL.x) * W;    // face width in pixels
-  const centerX   = ((jawL.x + jawR.x) / 2) * W;      // horizontal centre of face
+  const faceH     = Math.max(chinY - foreheadY, 10); // face height in px
+  const faceW     = Math.abs(jawR.x - jawL.x) * W;   // face width in px
+  const centerX   = ((jawL.x + jawR.x) / 2) * W;     // horizontal centre
 
-  // ── Derive body positions from face proportions ───────────────────────────────
-  // Collar / top of clothing: just past the chin
-  const clothingTop  = chinY + faceH * 0.08;
-
-  // Shoulder line: 0.85 heads below chin
-  const shoulderY    = chinY + faceH * 0.85;
-
-  // Bottom of visible clothing: extend 2.5 heads below chin or to canvas bottom
-  const clothingBot  = Math.min(H, chinY + faceH * 2.8);
-
-  // Widths at key heights
-  const halfCollarW  = faceW * 0.32;            // narrow at neck
-  const halfShoulderW = faceW * 1.05;           // shoulders ≈ 2.1× face width
-  const halfHemW     = Math.min(                // hem as wide as shoulders or canvas
-    Math.max(halfShoulderW, faceW * 1.15),
-    W * 0.52,
-  );
-
-  // ── Parse hex colour ─────────────────────────────────────────────────────────
-  const bigint = parseInt(hex.slice(1), 16);
-  const rr = (bigint >> 16) & 255;
-  const gg = (bigint >> 8)  & 255;
-  const bb = bigint & 255;
-
-  // ── Gradient: opaque at collar, solid through chest, gentle fade at hem ──────
-  const grad = ctx.createLinearGradient(centerX, clothingTop, centerX, clothingBot);
-  grad.addColorStop(0,    `rgba(${rr},${gg},${bb},0.82)`);
-  grad.addColorStop(0.12, `rgba(${rr},${gg},${bb},0.76)`);
-  grad.addColorStop(0.55, `rgba(${rr},${gg},${bb},0.72)`);
-  grad.addColorStop(1,    `rgba(${rr},${gg},${bb},0.60)`);
-
-  // ── Shape: three-zone trapezoid (collar → shoulder → torso) ──────────────────
-  // We use cubic Bézier curves so the silhouette has a natural shoulder slope
-  // rather than straight diagonal lines.
+  // ── 2. Derive clothing keypoints from face proportions ───────────────────────
   //
-  //         collar top (narrow)
-  //            /‾‾‾‾‾‾\
-  //           /  neck   \
-  //          /___________\   ← shoulder line (wider)
-  //         |             |
-  //         |    torso    |
-  //         |_____________|  ← hem (widest / canvas edge)
+  //   FACE   ┌─────────────┐  ← foreheadY
+  //          │             │
+  //          │   (face)    │
+  //          └─────────────┘  ← chinY
+  //   NECK   (skin — no overlay)
+  //          ┌──── ── ─────┐  ← collarY  (clothing starts here)
+  //   SHIRT ╱               ╲ ← shoulderY
+  //        │                 │
+  //        │    (torso)      │
+  //        └─────────────────┘ ← clothingBot (canvas bottom or 3 heads below chin)
   //
+  const collarY    = chinY + faceH * 0.42;  // crew-neck sits at collarbone
+  const shoulderY  = chinY + faceH * 0.85;  // shoulder tips
+  const clothingBot = Math.min(H, chinY + faceH * 3.0); // to canvas bottom
+
+  // Widths — clothing is already at full shoulder width at the neckline
+  const halfNecklineW  = faceW * 0.60;   // crew-neck opening (wider than the throat)
+  const halfShoulderW  = Math.min(faceW * 1.05, W * 0.48); // shoulder tips
+  const halfHemW       = Math.min(faceW * 1.15, W * 0.50); // hem (full torso width)
+
+  // ── 3. Parse colour ──────────────────────────────────────────────────────────
+  const n  = parseInt(hex.slice(1), 16);
+  const rr = (n >> 16) & 255;
+  const gg = (n >> 8)  & 255;
+  const bb = n & 255;
+
+  // ── 4. Gradient — opaque from neckline, stays solid, barely fades at hem ────
+  const grad = ctx.createLinearGradient(centerX, collarY, centerX, clothingBot);
+  grad.addColorStop(0,    `rgba(${rr},${gg},${bb},0.84)`);
+  grad.addColorStop(0.20, `rgba(${rr},${gg},${bb},0.78)`);
+  grad.addColorStop(0.70, `rgba(${rr},${gg},${bb},0.74)`);
+  grad.addColorStop(1,    `rgba(${rr},${gg},${bb},0.65)`);
+
+  // ── 5. Draw the shirt silhouette ─────────────────────────────────────────────
+  // Path goes: neckline (wide oval-like top) → shoulder slope curves → torso
   ctx.save();
   ctx.beginPath();
 
-  // Top-left corner (collar)
-  ctx.moveTo(centerX - halfCollarW, clothingTop);
-  // Top-right corner (collar)
-  ctx.lineTo(centerX + halfCollarW, clothingTop);
-
-  // Right side: collar → shoulder → hem (outward curve)
+  // Neckline — a gentle arc across the top (crew-neck style)
+  // Left neckline corner
+  ctx.moveTo(centerX - halfNecklineW, collarY);
+  // Arc across the top (slightly dipping in the centre for a natural neckline)
   ctx.bezierCurveTo(
-    centerX + halfCollarW  + halfShoulderW * 0.05, clothingTop  + (shoulderY - clothingTop) * 0.6,
-    centerX + halfShoulderW,                        shoulderY,
-    centerX + halfShoulderW,                        shoulderY,
-  );
-  ctx.bezierCurveTo(
-    centerX + halfShoulderW + (halfHemW - halfShoulderW) * 0.3, shoulderY + (clothingBot - shoulderY) * 0.4,
-    centerX + halfHemW,                              clothingBot,
-    centerX + halfHemW,                              clothingBot,
+    centerX - halfNecklineW * 0.3, collarY + faceH * 0.06,   // left control
+    centerX + halfNecklineW * 0.3, collarY + faceH * 0.06,   // right control
+    centerX + halfNecklineW, collarY,                          // right corner
   );
 
-  // Bottom edge (hem)
+  // Right side: neckline corner → shoulder tip (outward Bézier)
+  ctx.bezierCurveTo(
+    centerX + halfNecklineW + (halfShoulderW - halfNecklineW) * 0.5,
+    collarY + (shoulderY - collarY) * 0.5,
+    centerX + halfShoulderW,
+    shoulderY,
+    centerX + halfShoulderW,
+    shoulderY,
+  );
+
+  // Right side: shoulder tip → hem
+  ctx.lineTo(centerX + halfHemW, clothingBot);
+
+  // Hem (straight bottom edge)
   ctx.lineTo(centerX - halfHemW, clothingBot);
 
-  // Left side: hem → shoulder → collar (inward curve, mirror of right)
+  // Left side: hem → shoulder tip
+  ctx.lineTo(centerX - halfShoulderW, shoulderY);
+
+  // Left side: shoulder tip → neckline corner (inward Bézier)
   ctx.bezierCurveTo(
-    centerX - halfShoulderW - (halfHemW - halfShoulderW) * 0.3, shoulderY + (clothingBot - shoulderY) * 0.4,
-    centerX - halfShoulderW,                         shoulderY,
-    centerX - halfShoulderW,                         shoulderY,
-  );
-  ctx.bezierCurveTo(
-    centerX - halfCollarW  - halfShoulderW * 0.05, clothingTop + (shoulderY - clothingTop) * 0.6,
-    centerX - halfCollarW,                          clothingTop,
-    centerX - halfCollarW,                          clothingTop,
+    centerX - halfShoulderW,
+    shoulderY,
+    centerX - halfNecklineW - (halfShoulderW - halfNecklineW) * 0.5,
+    collarY + (shoulderY - collarY) * 0.5,
+    centerX - halfNecklineW,
+    collarY,
   );
 
   ctx.closePath();
 
-  // Feathered edges: shadow blur scaled to face height for proportional softness
-  ctx.shadowBlur  = faceH * 0.08;
-  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.30)`;
+  // Soft feathered edge
+  ctx.shadowBlur  = faceH * 0.06;
+  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.25)`;
   ctx.fillStyle   = grad;
   ctx.fill();
 
-  // ── Subtle neckline highlight (V-shape at collar top) ────────────────────────
-  // A thin semi-transparent lighter stripe along the collar edge gives depth.
-  ctx.shadowBlur = 0;
-  ctx.strokeStyle = `rgba(255,255,255,0.18)`;
-  ctx.lineWidth   = faceH * 0.012;
+  // ── 6. Subtle crew-neck rim highlight ────────────────────────────────────────
+  ctx.shadowBlur  = 0;
+  ctx.strokeStyle = `rgba(255,255,255,0.20)`;
+  ctx.lineWidth   = faceH * 0.010;
   ctx.beginPath();
-  ctx.moveTo(centerX - halfCollarW + faceW * 0.04, clothingTop + faceH * 0.01);
-  ctx.lineTo(centerX,                               clothingTop + faceH * 0.09);
-  ctx.lineTo(centerX + halfCollarW - faceW * 0.04, clothingTop + faceH * 0.01);
+  ctx.moveTo(centerX - halfNecklineW, collarY);
+  ctx.bezierCurveTo(
+    centerX - halfNecklineW * 0.3, collarY + faceH * 0.06,
+    centerX + halfNecklineW * 0.3, collarY + faceH * 0.06,
+    centerX + halfNecklineW, collarY,
+  );
   ctx.stroke();
 
   ctx.restore();
