@@ -248,136 +248,143 @@ function analyzeColorHarmony(
 }
 
 // ─── Try-on overlay renderer ───────────────────────────────────────────────────
-// Draws the captured image + a clothing colour drape starting at the COLLARBONE,
-// leaving the throat/neck skin fully visible above it.
+// Always renders into a fixed 480×640 portrait canvas so that:
+//   • The image is never distorted regardless of its original aspect ratio
+//   • Landmark pixel coordinates are always correct and consistent
+//   • The clothing overlay is always visible even on close-up selfies
 //
-// Human proportion ratios used (1 head = forehead-to-chin distance):
-//   collarbone      ≈ chin + 0.42 heads  → where a crew-neck shirt starts
-//   shoulder tips   ≈ chin + 0.85 heads  → lateral spread of shoulders
-//   torso bottom    ≈ chin + 3.0  heads  → clipped to canvas bottom
-//   shoulder width  ≈ 2.1× face width
+// Image is drawn "scale-to-cover" (fills canvas, may crop edges — same as
+// CSS object-cover) so the face is always visible and centred.
 //
+// Clothing proportions (1 head = forehead-to-chin in canvas pixels):
+//   collarbone  ≈ chin + 0.42 heads   — clamped to ≤ 75% canvas height
+//   shoulders   ≈ collarbone + 0.43 heads
+//   width       ≈ 2.1× face width at shoulders
+//
+const CW = 480, CH = 640; // fixed portrait canvas size
+
 function drawTryOn(
   canvas: HTMLCanvasElement,
   img: HTMLImageElement,
   lms: Array<{ x: number; y: number; z: number }>,
   hex: string,
 ) {
-  const W = canvas.width, H = canvas.height;
+  // ── 1. Fix canvas to portrait size & draw image scale-to-cover ──────────────
+  canvas.width  = CW;
+  canvas.height = CH;
   const ctx = canvas.getContext("2d")!;
-  ctx.clearRect(0, 0, W, H);
-  ctx.drawImage(img, 0, 0, W, H);
+  ctx.clearRect(0, 0, CW, CH);
 
-  // ── 1. Measure the face ──────────────────────────────────────────────────────
+  // Scale the image to cover the canvas (fills fully, crops excess)
+  const scale   = Math.max(CW / img.width, CH / img.height);
+  const drawW   = img.width  * scale;
+  const drawH   = img.height * scale;
+  const offsetX = (CW - drawW) / 2;   // negative when cropping horizontally
+  const offsetY = (CH - drawH) / 2;   // negative when cropping vertically
+  ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+
+  // ── 2. Map normalized landmarks → canvas pixel space ────────────────────────
+  // MediaPipe landmarks are normalised to [0,1] relative to the original image.
+  // We apply the same scale + offset used when drawing the image above.
+  const px = (lm: { x: number }) => lm.x * img.width  * scale + offsetX;
+  const py = (lm: { y: number }) => lm.y * img.height * scale + offsetY;
+
   const forehead = lms[FOREHEAD_TOP];
   const chin     = lms[CHIN_TIP];
   const jawL     = lms[JAW_LEFT];
   const jawR     = lms[JAW_RIGHT];
   if (!forehead || !chin || !jawL || !jawR) return;
 
-  const foreheadY = forehead.y * H;
-  const chinY     = chin.y     * H;
-  const faceH     = Math.max(chinY - foreheadY, 10); // face height in px
-  const faceW     = Math.abs(jawR.x - jawL.x) * W;   // face width in px
-  const centerX   = ((jawL.x + jawR.x) / 2) * W;     // horizontal centre
+  const foreheadPy = py(forehead);
+  const chinPy     = py(chin);
+  const faceH      = Math.max(chinPy - foreheadPy, 10); // face height in canvas px
+  const faceW      = Math.abs(px(jawR) - px(jawL));      // face width in canvas px
+  const centerX    = (px(jawL) + px(jawR)) / 2;
 
-  // ── 2. Derive clothing keypoints from face proportions ───────────────────────
-  //
-  //   FACE   ┌─────────────┐  ← foreheadY
-  //          │             │
-  //          │   (face)    │
-  //          └─────────────┘  ← chinY
-  //   NECK   (skin — no overlay)
-  //          ┌──── ── ─────┐  ← collarY  (clothing starts here)
-  //   SHIRT ╱               ╲ ← shoulderY
-  //        │                 │
-  //        │    (torso)      │
-  //        └─────────────────┘ ← clothingBot (canvas bottom or 3 heads below chin)
-  //
-  const collarY    = chinY + faceH * 0.42;  // crew-neck sits at collarbone
-  const shoulderY  = chinY + faceH * 0.85;  // shoulder tips
-  const clothingBot = Math.min(H, chinY + faceH * 3.0); // to canvas bottom
+  // ── 3. Clothing keypoints ────────────────────────────────────────────────────
+  // Collarbone: 0.42 heads below chin — but clamped so it's never below 75%
+  // of the canvas height (ensures clothing is always visible even in headshots).
+  const rawCollarY  = chinPy + faceH * 0.42;
+  const collarY     = Math.min(rawCollarY, CH * 0.75);
+  const shoulderY   = collarY  + faceH * 0.43;          // shoulder tips
+  const clothingBot = CH;                                // always fill to bottom
 
-  // Widths — clothing is already at full shoulder width at the neckline
-  const halfNecklineW  = faceW * 0.60;   // crew-neck opening (wider than the throat)
-  const halfShoulderW  = Math.min(faceW * 1.05, W * 0.48); // shoulder tips
-  const halfHemW       = Math.min(faceW * 1.15, W * 0.50); // hem (full torso width)
+  // Widths at each zone
+  const halfNecklineW = Math.max(faceW * 0.55, CW * 0.12);      // crew-neck opening
+  const halfShoulderW = Math.min(faceW * 1.05, CW * 0.48);      // shoulder width
+  const halfHemW      = Math.min(faceW * 1.15, CW * 0.50);      // full torso at hem
 
-  // ── 3. Parse colour ──────────────────────────────────────────────────────────
+  // ── 4. Parse hex colour ──────────────────────────────────────────────────────
   const n  = parseInt(hex.slice(1), 16);
   const rr = (n >> 16) & 255;
   const gg = (n >> 8)  & 255;
   const bb = n & 255;
 
-  // ── 4. Gradient — opaque from neckline, stays solid, barely fades at hem ────
+  // ── 5. Gradient ──────────────────────────────────────────────────────────────
   const grad = ctx.createLinearGradient(centerX, collarY, centerX, clothingBot);
-  grad.addColorStop(0,    `rgba(${rr},${gg},${bb},0.84)`);
-  grad.addColorStop(0.20, `rgba(${rr},${gg},${bb},0.78)`);
-  grad.addColorStop(0.70, `rgba(${rr},${gg},${bb},0.74)`);
-  grad.addColorStop(1,    `rgba(${rr},${gg},${bb},0.65)`);
+  grad.addColorStop(0,    `rgba(${rr},${gg},${bb},0.85)`);
+  grad.addColorStop(0.25, `rgba(${rr},${gg},${bb},0.80)`);
+  grad.addColorStop(0.70, `rgba(${rr},${gg},${bb},0.75)`);
+  grad.addColorStop(1,    `rgba(${rr},${gg},${bb},0.68)`);
 
-  // ── 5. Draw the shirt silhouette ─────────────────────────────────────────────
-  // Path goes: neckline (wide oval-like top) → shoulder slope curves → torso
+  // ── 6. Draw shirt silhouette ─────────────────────────────────────────────────
+  //
+  //       ╔═══════╗   ← crew-neck arc (collarY)
+  //      ╱         ╲  ← shoulder slope curves
+  //     │           │ ← torso (straight sides)
+  //     └───────────┘ ← hem (CH)
+  //
   ctx.save();
   ctx.beginPath();
 
-  // Neckline — a gentle arc across the top (crew-neck style)
-  // Left neckline corner
+  // Crew-neck arc across the top (dips slightly in the centre)
   ctx.moveTo(centerX - halfNecklineW, collarY);
-  // Arc across the top (slightly dipping in the centre for a natural neckline)
   ctx.bezierCurveTo(
-    centerX - halfNecklineW * 0.3, collarY + faceH * 0.06,   // left control
-    centerX + halfNecklineW * 0.3, collarY + faceH * 0.06,   // right control
-    centerX + halfNecklineW, collarY,                          // right corner
+    centerX - halfNecklineW * 0.3, collarY + faceH * 0.05,
+    centerX + halfNecklineW * 0.3, collarY + faceH * 0.05,
+    centerX + halfNecklineW,       collarY,
   );
 
-  // Right side: neckline corner → shoulder tip (outward Bézier)
+  // Right: neckline → shoulder (outward curve)
   ctx.bezierCurveTo(
-    centerX + halfNecklineW + (halfShoulderW - halfNecklineW) * 0.5,
-    collarY + (shoulderY - collarY) * 0.5,
-    centerX + halfShoulderW,
-    shoulderY,
-    centerX + halfShoulderW,
-    shoulderY,
+    centerX + halfNecklineW + (halfShoulderW - halfNecklineW) * 0.55, collarY + (shoulderY - collarY) * 0.4,
+    centerX + halfShoulderW,                                           shoulderY,
+    centerX + halfShoulderW,                                           shoulderY,
   );
 
-  // Right side: shoulder tip → hem
+  // Right torso down to hem
   ctx.lineTo(centerX + halfHemW, clothingBot);
 
-  // Hem (straight bottom edge)
+  // Hem
   ctx.lineTo(centerX - halfHemW, clothingBot);
 
-  // Left side: hem → shoulder tip
+  // Left torso up to shoulder
   ctx.lineTo(centerX - halfShoulderW, shoulderY);
 
-  // Left side: shoulder tip → neckline corner (inward Bézier)
+  // Left: shoulder → neckline (inward curve)
   ctx.bezierCurveTo(
-    centerX - halfShoulderW,
-    shoulderY,
-    centerX - halfNecklineW - (halfShoulderW - halfNecklineW) * 0.5,
-    collarY + (shoulderY - collarY) * 0.5,
-    centerX - halfNecklineW,
-    collarY,
+    centerX - halfShoulderW,                                           shoulderY,
+    centerX - halfNecklineW - (halfShoulderW - halfNecklineW) * 0.55, collarY + (shoulderY - collarY) * 0.4,
+    centerX - halfNecklineW,                                           collarY,
   );
 
   ctx.closePath();
 
-  // Soft feathered edge
-  ctx.shadowBlur  = faceH * 0.06;
-  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.25)`;
+  ctx.shadowBlur  = faceH * 0.05;
+  ctx.shadowColor = `rgba(${rr},${gg},${bb},0.22)`;
   ctx.fillStyle   = grad;
   ctx.fill();
 
-  // ── 6. Subtle crew-neck rim highlight ────────────────────────────────────────
+  // Subtle neckline highlight rim
   ctx.shadowBlur  = 0;
-  ctx.strokeStyle = `rgba(255,255,255,0.20)`;
-  ctx.lineWidth   = faceH * 0.010;
+  ctx.strokeStyle = `rgba(255,255,255,0.22)`;
+  ctx.lineWidth   = Math.max(faceH * 0.009, 1);
   ctx.beginPath();
   ctx.moveTo(centerX - halfNecklineW, collarY);
   ctx.bezierCurveTo(
-    centerX - halfNecklineW * 0.3, collarY + faceH * 0.06,
-    centerX + halfNecklineW * 0.3, collarY + faceH * 0.06,
-    centerX + halfNecklineW, collarY,
+    centerX - halfNecklineW * 0.3, collarY + faceH * 0.05,
+    centerX + halfNecklineW * 0.3, collarY + faceH * 0.05,
+    centerX + halfNecklineW,       collarY,
   );
   ctx.stroke();
 
@@ -535,10 +542,8 @@ export default function Home() {
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
-      const canvas = tryOnCanvasRef.current!;
-      canvas.width  = img.width;
-      canvas.height = img.height;
-      drawTryOn(canvas, img, landmarks, tryOnColor);
+      // drawTryOn owns the canvas dimensions — it sets them to a fixed portrait size
+      drawTryOn(tryOnCanvasRef.current!, img, landmarks, tryOnColor);
     };
     img.src = imageSrc;
   }, [tryOnColor, landmarks, imageSrc]);
@@ -771,23 +776,23 @@ export default function Home() {
               </p>
 
               <div className="flex flex-col lg:flex-row gap-6 items-start">
-                {/* Canvas */}
-                <div className="w-full lg:w-64 shrink-0 relative rounded-2xl overflow-hidden shadow-lg bg-muted aspect-[3/4] flex items-center justify-center">
+                {/* Canvas — always 480×640 internally, CSS scales it to fit the column */}
+                <div className="w-full lg:w-64 shrink-0 rounded-2xl overflow-hidden shadow-lg bg-muted">
                   {tryOnColor ? (
                     <canvas
                       ref={tryOnCanvasRef}
-                      className="w-full h-full object-cover"
+                      className="w-full h-auto block"
                       data-testid="canvas-tryon"
                     />
                   ) : (
-                    <div className="text-center p-4">
+                    <div className="relative aspect-[3/4]">
                       <img
                         src={imageSrc!}
                         alt="Your photo"
-                        className="w-full h-full object-cover absolute inset-0 rounded-2xl"
+                        className="w-full h-full object-cover absolute inset-0"
                       />
-                      <div className="absolute inset-0 bg-background/60 flex items-center justify-center rounded-2xl">
-                        <p className="text-sm font-medium text-foreground/80 px-4">
+                      <div className="absolute inset-0 bg-background/60 flex items-center justify-center">
+                        <p className="text-sm font-medium text-foreground/80 px-4 text-center">
                           Pick a color to see the try-on
                         </p>
                       </div>
