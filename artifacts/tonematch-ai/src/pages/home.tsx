@@ -384,9 +384,6 @@ function drawTryOn(
   ctx.stroke();
 
   ctx.restore();
-
-  // Suppress unused variable warning
-  void neckFraction;
 }
 
 // ─── Helpers for try-on palette dots ─────────────────────────────────────────
